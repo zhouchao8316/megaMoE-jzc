@@ -1,0 +1,583 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file all_gather_bmm_kernel.h
+ * \brief 非量化（FP16/BF16）AllGather + BatchMatMul 内核 — 基于 FragmentTensor
+ *
+ * 底本 apace/kernel/matmul/quant_batch_matmul/all_gather_qbmm_mx_kernel.h（去 scale + 非量化组件替换）：
+ *   - 去 FragScaleA/scaleB 全通路（fragment、L1 分区、scale 等待、L2 hint scaleB）；
+ *   - DispatchPolicy/BlockScheduler 换 Blaze 非量化组件（MatmulMultiBlockBasic +
+ *     BlockSchedulerMatmulBasic，官方 UT mat_mul_basic.h 同款组合）；调度迭代协议同步切换为
+ *     basic 调度器 for-loop 协议（GetBlockShape/GetBlockCoord/GetCoreNums）；
+ *   - LayoutB 双布局模板化（TransB ? dn_ext : nd_ext，B6）；
+ *   - BiasType = CType（B5：bias=x1 dtype 直用，mmad 消费侧恒 fp32 由硬件 conv_control 承担）；
+ *   - MAX_RANK_SIZE 16→64、FragmentTensor MaxFragments 32→64（B7 rankSize 支持域 2~64）；
+ *   - 三区逻辑 M / WaitTile 递进 / FragmentTensor 复用 / 输出分段原样保留。
+ */
+
+#pragma once
+
+#include "kernel_basic_intf.h"
+#include "kernel_tiling/kernel_tiling.h"
+
+#include "blaze/gemm/utils/common_utils.h"
+#include "blaze/gemm/policy/dispatch_policy.h"
+#include "blaze/gemm/block/block_scheduler_matmul_basic.h"
+#include "blaze/epilogue/block/block_epilogue_empty.h"
+#include "blaze/gemm/utils/layout_utils.h"
+#include "include/tensor_api/tensor.h"
+#include "../../../block/mmad/bmm_block_mmad_fragment.h"
+#include "../../../basic/fragment_tensor/fragment_tensor.h"
+#include "../../../basic/fragment_tensor/fragment_tensor_api.h"
+#include "../../../tiling/matmul_tiling/quant_matmul_tiling_data.h"
+
+namespace Apace {
+
+using namespace AscendC;
+
+using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
+
+enum RegionTag {
+    HEAD,
+    MAIN,
+    TAIL
+};
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+class AllGatherBmmKernel {
+public:
+    __aicore__ inline AllGatherBmmKernel() {}
+    __aicore__ inline ~AllGatherBmmKernel() {}
+
+    // ---- Component types（非量化组件替换，官方 UT mat_mul_basic.h 同款组合）----
+    using LayoutA = asc::te::nd_ext_layout_ptn;
+    using LayoutB =
+        AscendC::Std::conditional_t<TransB, asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn>; // B6 双布局模板化
+    using LayoutC = asc::te::nd_ext_layout_ptn;
+    using DispatchPolicy = Blaze::Gemm::MatmulMultiBlockBasic<0, 0, Blaze::Gemm::KernelMmadMultiBlockBasic, 0>;
+    using BlockEpilogue = Blaze::Gemm::Block::BlockEpilogueEmpty;
+    using BlockScheduler = Blaze::Gemm::Block::BlockSchedulerMatmulBasic<ProblemShape>;
+    using BiasType = CType; // B5 结论：bias=x1 dtype 直用
+    using BlockSchedulerParams = typename BlockScheduler::Params;
+
+    // ---- Compile-time constants ----
+    static constexpr int64_t kCacheLineAlignMask = 0x7f; // 128B cache line alignment
+    static constexpr uint32_t DIMS_NUM = 2UL;
+
+    // ---- Layout factories（c0 跟随 dtype trait）----
+    using MakeLayoutA = asc::te::frame_layout_format<LayoutA, AscendC::Std::Int<asc::te::c0_element<AType>>>;
+    using MakeLayoutB = asc::te::frame_layout_format<LayoutB, AscendC::Std::Int<asc::te::c0_element<BType>>>;
+    using MakeLayoutC = asc::te::frame_layout_format<LayoutC, AscendC::Std::Int<asc::te::c0_element<CType>>>;
+    using MakeLayoutBias = asc::te::frame_layout_format<asc::te::nd_ext_layout_ptn>;
+
+    // ---- Fragment MMAD types ----
+    using BlockMmadFrag = Blaze::Gemm::Block::BmmBlockMmadFragment<0, false, AType, LayoutA, BType, LayoutB, CType,
+                                                                   LayoutC, BiasType, LayoutC>;
+    static constexpr bool weightNz = BlockMmadFrag::weightNz;
+    using FragL1Params = typename BlockMmadFrag::L1Params;
+    using FragBlockShape = typename BlockMmadFrag::BlockShape;
+
+    // ---- FragmentTensor types（MaxFragments 模板实参 64：MAIN 需 R−1≤63、TAIL 需 R≤64）----
+    static constexpr uint32_t MAX_FRAG = 64U;
+    using FragTensorA = Apace::Basic::FragmentTensor<DIMS_NUM, MAX_FRAG, MakeLayoutA, AType>;
+    using FragTensorC = Apace::Basic::FragmentTensor<DIMS_NUM, MAX_FRAG, MakeLayoutC, CType>;
+
+    /**
+     * @brief Tiling 配置（对标 blaze QBMMTiling）
+     */
+    struct QBMMTiling {
+        uint32_t baseM{0};
+        uint32_t baseN{0};
+        uint32_t baseK{0};
+        uint32_t dbL0C{0};
+    };
+
+    /**
+     * @brief Fragment 相关参数
+     */
+    struct FragmentParams {
+        uint32_t tileCnt{0};
+        uint32_t tileM{0};
+        uint32_t tailCnt{0};
+        uint32_t tailM{0};
+        uint32_t paddedTailM{0};
+        uint32_t commTurn{0};
+        uint64_t headRows{0};
+        uint32_t rankId{0};
+        uint32_t rankSize{0};
+        uint32_t mPerRank{0}; // M per rank
+        uint64_t k{0};
+        uint64_t n{0};
+    };
+
+    /**
+     * @brief 顶层参数结构
+     */
+    struct Params {
+        const QuantMatmulTilingData* mmTile{nullptr};
+        QBMMTiling qbmmParams;
+        FragmentParams fragParams;
+
+        // GM pointers
+        GM_ADDR aGM{nullptr};
+        GM_ADDR bGM{nullptr};
+        GM_ADDR cGM{nullptr};
+        GM_ADDR biasGM{nullptr};
+        bool isBias{false};
+
+        // Win buffer base addresses (computed by communication layer)
+        GM_ADDR winDataBase{nullptr};
+
+        // Computed dimensions
+        uint64_t dataBytesPerMRow{0};
+        uint64_t cBytesPerM{0};
+    };
+
+    __aicore__ inline void Run(const Params& params);
+    __aicore__ inline void operator()(const Params& params)
+    {
+        Run(params);
+    }
+    __aicore__ inline CommPolicy& GetCommPolicy()
+    {
+        return commPolicy_;
+    }
+
+private:
+    __aicore__ inline void Init(const Params& params);
+    __aicore__ inline void Process(const Params& params, const ProblemShape& problemShape, BlockScheduler& bs,
+                                   BlockMmadFrag& mmadFrag);
+
+    // ---- L2 cache optimization（去 scaleB，DN/ND 布局条件沿用底本逻辑）----
+    template <typename TensorB>
+    __aicore__ inline void SetL2Cache(const ProblemShape& problemShape, int64_t baseM, int64_t baseN, TensorB& gmB);
+
+    // ---- FragmentTensor builders ----
+    __aicore__ inline void BuildFragmentTensors(const Params& params);
+    __aicore__ inline void EnsureWinRankBasesReady(const Params& params);
+    __aicore__ inline void BuildMainFragment(const Params& params, uint32_t roundIdx);
+    __aicore__ inline void BuildTailFragment(const Params& params);
+    __aicore__ inline void UpdateMainRoundAddrs(const Params& params, uint32_t roundIdx);
+    __aicore__ inline Apace::Basic::FragmentParam<DIMS_NUM> MakeFragParam(uint64_t fragSize, uint64_t realFragSize,
+                                                                          uint32_t fragCnt, uint64_t shape1) const;
+
+    // ---- Tile context resolution ----
+    struct TileCtx {
+        uint32_t dependTileIdx;
+        uint32_t roundIdx;
+        RegionTag region;
+        int64_t regionMPos;
+        const FragTensorA* fragA;
+        const FragTensorC* fragC;
+        uint64_t rankCnt;
+    };
+    __aicore__ inline TileCtx ResolveTileCtx(int64_t mPos, int64_t headMainRows, int64_t mainRoundRows,
+                                             int64_t mainSectionRows, uint32_t rankSize, uint32_t commTurn) const;
+
+    // ---- GM addresses ----
+    __gm__ AType* aGmAddr_{nullptr};
+    __gm__ BType* bGmAddr_{nullptr};
+    __gm__ CType* cGmAddr_{nullptr};
+    __gm__ BiasType* biasGmAddr_{nullptr};
+
+    // ---- FragmentTensor state（去 scale fragment）----
+    FragTensorA headFragA_{};
+    FragTensorC headFragC_{};
+    FragTensorA curMainA_{};
+    FragTensorC curMainC_{};
+    FragTensorA tailFragA_{};
+    FragTensorC tailFragC_{};
+
+    static constexpr uint32_t MAX_RANK_SIZE = 64U; // 与 tiling rank_size 上限一致（B7 支持域 2~64）
+    GM_ADDR cFragAddrs_[MAX_RANK_SIZE]{};
+    GM_ADDR winDataRankBase_[MAX_RANK_SIZE]{};
+
+    GM_ADDR headAddrListA_[MAX_FRAG]{};
+    GM_ADDR headAddrListC_[MAX_FRAG]{};
+    GM_ADDR mainAddrListA_[MAX_FRAG]{};
+    GM_ADDR mainAddrListC_[MAX_FRAG]{};
+    GM_ADDR tailAddrListA_[MAX_FRAG]{};
+    GM_ADDR tailAddrListC_[MAX_FRAG]{};
+
+    CommPolicy commPolicy_;
+    uint32_t curMainRoundIdx_{0xFFFFFFFF};
+    bool winBasesReady_{false};
+    bool tailBuilt_{false};
+    uint64_t curRoundDataOff_{};
+    uint64_t curRoundCOff_{};
+
+    // ---- Tile strides ----
+    uint64_t tileMDataStride_{};
+    uint64_t tileMCStride_{};
+};
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::Init(const Params& params)
+{
+    aGmAddr_ = reinterpret_cast<__gm__ AType*>(params.aGM);
+    bGmAddr_ = reinterpret_cast<__gm__ BType*>(params.bGM);
+    cGmAddr_ = reinterpret_cast<__gm__ CType*>(params.cGM);
+    biasGmAddr_ = reinterpret_cast<__gm__ BiasType*>(params.biasGM);
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+template <typename TensorB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::SetL2Cache(
+    const ProblemShape& problemShape, int64_t baseM, int64_t baseN, TensorB& gmB)
+{
+    const bool fullMBlock = (baseM >= asc::te::get<Blaze::Gemm::MNK_M>(problemShape));
+
+    // B (DN layout): K 轴为 leading dim，对齐 128B 时关闭 L2 cache 以 streaming
+    if constexpr (weightNz) {
+        gmB.set_l2_cache_hint(fullMBlock ? asc::te::cache_mode::disable : asc::te::cache_mode::normal);
+    } else {
+        // DN: transB → fast dim = K
+        const bool bAlignForL2Stream = (asc::te::get<Blaze::Gemm::MNK_K>(problemShape) & kCacheLineAlignMask) == 0;
+        gmB.set_l2_cache_hint((fullMBlock && bAlignForL2Stream) ? asc::te::cache_mode::disable :
+                                                                  asc::te::cache_mode::normal);
+    }
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::Run(const Params& params)
+{
+    Init(params);
+
+    const auto& mmT = *params.mmTile;
+    const auto& fp = params.fragParams;
+    const int64_t Ki = static_cast<int64_t>(fp.k);
+    const int64_t Ni = static_cast<int64_t>(fp.n);
+
+    // 总 logical M = head + main 段 + tail。
+    bool hasTail = (fp.tailCnt > 0 && fp.tailM > 0);
+    const int64_t headMainRows = static_cast<int64_t>(fp.headRows);
+    const int64_t mainRoundRows = static_cast<int64_t>(fp.rankSize - 1) * static_cast<int64_t>(fp.tileM);
+    const int64_t mainSectionRows = static_cast<int64_t>(fp.tileCnt) * mainRoundRows;
+
+    const int64_t tailRows = hasTail ? static_cast<int64_t>(fp.rankSize) * static_cast<int64_t>(fp.paddedTailM) : 0;
+    const int64_t totalLogicalM = headMainRows + mainSectionRows + tailRows;
+
+    // 调度器参数（BlockSchedulerMatmulBasic：调度块 = L0 tile，底本 qbmm 同语义）
+    BlockSchedulerParams schParams;
+    schParams.mL1 = mmT.baseM;
+    schParams.nL1 = mmT.baseN;
+    schParams.kL1 = mmT.baseK;
+    schParams.baseM = mmT.baseM;
+    schParams.baseN = mmT.baseN;
+    schParams.baseK = mmT.baseK;
+
+    schParams.mTailCnt = 1;
+    schParams.nTailCnt = 1;
+    schParams.mBaseTailSplitCnt = 1;
+    schParams.nBaseTailSplitCnt = 1;
+    schParams.mTailMain = 0;
+    schParams.nTailMain = 0;
+
+    FragBlockShape l0TileShape{static_cast<int64_t>(mmT.baseM), static_cast<int64_t>(mmT.baseN),
+                               static_cast<int64_t>(mmT.baseK), 0L};
+    FragL1Params fragL1{static_cast<uint64_t>(mmT.stepK) * mmT.baseK, mmT.nBufferNum};
+
+    ProblemShape problemShape{totalLogicalM, Ni, Ki, 1};
+    BlockScheduler sch(problemShape, schParams);
+    BlockMmadFrag mmadFrag;
+    mmadFrag.Init(problemShape, l0TileShape, fragL1, params.isBias, mmT.dbL0c > 1);
+
+    // 延迟构建 fragment tensor（head 先建，main/tail 在 Process 中按需建）
+    BuildFragmentTensors(params);
+
+    Process(params, problemShape, sch, mmadFrag);
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::Process(
+    const Params& params, const ProblemShape& problemShape, BlockScheduler& sch, BlockMmadFrag& mmadFrag)
+{
+    const auto& fp = params.fragParams;
+    const int64_t Ki = static_cast<int64_t>(fp.k);
+    const int64_t Ni = static_cast<int64_t>(fp.n);
+
+    const int64_t headMainRows = static_cast<int64_t>(fp.headRows);
+    const int64_t mainRoundRows = static_cast<int64_t>(fp.rankSize - 1) * static_cast<int64_t>(fp.tileM);
+    const int64_t mainSectionRows = static_cast<int64_t>(fp.tileCnt) * mainRoundRows;
+
+    // B / bias 全局共享 tensor
+    auto gmB = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(bGmAddr_), MakeLayoutB{}(Ki, Ni));
+    __gm__ BiasType* biasNull = nullptr;
+    __gm__ BiasType* biasPtr = params.isBias ? biasGmAddr_ : biasNull;
+    auto gmBias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(biasPtr),
+                                       asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1L, Ni));
+
+    // basic 调度器迭代协议（kernel_matmul_basic.h MatmulProcess 同款）：
+    // 核内 blockIdx 递增步进 coreNums，调度顺序保持 mPos 单调（滑窗映射保序）⇒ WaitTile 递进消费不变量成立
+    const int64_t curBlockIdx = static_cast<int64_t>(AscendC::GetBlockIdx());
+    const int64_t totalBlockNums = sch.GetBlockNums();
+    const int64_t coreNums = static_cast<int64_t>(AscendC::GetBlockNum());
+    const int64_t realCoreNums = sch.GetCoreNums();
+    if (curBlockIdx >= realCoreNums) {
+        // 空闲核仍需按序消费全部通信句柄轮次（HCCL Wait 顺序约束，全核满足）
+        uint32_t drainTileIdx = 0;
+        while (drainTileIdx < fp.commTurn) {
+            drainTileIdx++;
+            commPolicy_.WaitTile(drainTileIdx);
+        }
+        return;
+    }
+
+    uint32_t readyTileIdx = 0;
+    commPolicy_.WaitTile(0);
+    // dependTileIdx=0 为本 rank 数据，无需等待通信。
+
+    for (int64_t blockIdx = curBlockIdx; blockIdx < totalBlockNums; blockIdx += coreNums) {
+        auto singleShape = sch.template GetBlockShape<BlockMmadFrag::transB, BType>(blockIdx);
+        int64_t curMtile = asc::te::get<Blaze::Gemm::IDX_M_TILEIDX>(singleShape);
+        int64_t curNtile = asc::te::get<Blaze::Gemm::IDX_N_TILEIDX>(singleShape);
+        if (curMtile <= 0 || curNtile <= 0) {
+            continue; // 尾块分裂越界片（basic 调度器返回 0 块），其余 blockIdx 仍可有效
+        }
+        auto blockCoord = sch.GetBlockCoord(blockIdx);
+        int64_t mPos = asc::te::get<Blaze::Gemm::MNK_M>(blockCoord);
+        int64_t nPos = asc::te::get<Blaze::Gemm::MNK_N>(blockCoord);
+
+        // Per-tile L2 cache hint（去 scaleB）
+        SetL2Cache(problemShape, curMtile, curNtile, gmB);
+
+        auto gmBlockB = gmB.slice(asc::te::make_coord(0L, nPos), asc::te::make_shape(Ki, curNtile));
+        auto gmBlockBias = gmBias.slice(asc::te::make_coord(0L, nPos), asc::te::make_shape(1L, curNtile));
+
+        const int64_t tailRegionEnd =
+            headMainRows + mainSectionRows + static_cast<int64_t>(fp.rankSize) * static_cast<int64_t>(fp.paddedTailM);
+        int64_t segPos = mPos;
+        const int64_t blkEnd = mPos + curMtile;
+        while (segPos < blkEnd) {
+            auto ctx = ResolveTileCtx(segPos, headMainRows, mainRoundRows, mainSectionRows, fp.rankSize, fp.commTurn);
+            int64_t segLimit;
+            if (ctx.region == HEAD) {
+                segLimit = headMainRows;
+            } else if (ctx.region == MAIN) {
+                segLimit = headMainRows + (static_cast<int64_t>(ctx.roundIdx) + 1) * mainRoundRows;
+            } else {
+                segLimit = tailRegionEnd;
+            }
+            int64_t segStop = (segLimit < blkEnd) ? segLimit : blkEnd;
+            if (segStop <= segPos) {
+                break; // 防御：块越出本段区域末（畸形块兜底）时截断，避免零长段循环
+            }
+            int64_t segLen = segStop - segPos;
+
+            while (readyTileIdx < ctx.dependTileIdx) {
+                readyTileIdx++;
+                commPolicy_.WaitTile(readyTileIdx);
+            }
+
+            // MAIN/TAIL 的 fragment tensor 延迟到首次命中时构建/更新地址。
+            if (ctx.region == MAIN) {
+                if (curMainRoundIdx_ == 0xFFFFFFFF) {
+                    BuildMainFragment(params, ctx.roundIdx);
+                } else if (curMainRoundIdx_ != ctx.roundIdx) {
+                    UpdateMainRoundAddrs(params, ctx.roundIdx);
+                }
+            } else if (ctx.region == TAIL && !tailBuilt_) {
+                BuildTailFragment(params);
+                tailBuilt_ = true;
+            }
+
+            auto coordA = asc::te::make_coord(ctx.regionMPos, 0L);
+            auto coordC = asc::te::make_coord(ctx.regionMPos, nPos);
+            auto shapeA = asc::te::make_shape(segLen, Ki);
+            auto shapeC = asc::te::make_shape(segLen, curNtile);
+            FragBlockShape segShape{segLen, curNtile, asc::te::get<Blaze::Gemm::IDX_K_IDX>(singleShape),
+                                    asc::te::get<3>(singleShape)};
+
+            auto blockA = ctx.fragA->slice(coordA, shapeA);
+            auto blockC = ctx.fragC->slice(coordC, shapeC);
+            mmadFrag(blockA, gmBlockB, gmBlockBias, cFragAddrs_, static_cast<uint64_t>(fp.mPerRank),
+                     static_cast<uint64_t>(fp.tileM), static_cast<uint64_t>(fp.tileCnt),
+                     static_cast<uint64_t>(fp.tailM), ctx.rankCnt, Ni, segShape, ctx.regionMPos, nPos, 0, blockC);
+            segPos = segStop;
+        }
+    }
+
+    // 确保所有 dependTileIdx 均已 wait（收尾清理）。
+    while (readyTileIdx < fp.commTurn) {
+        readyTileIdx++;
+        commPolicy_.WaitTile(readyTileIdx);
+    }
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline Apace::Basic::FragmentParam<AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::DIMS_NUM>
+AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::MakeFragParam(uint64_t fragSize, uint64_t realFragSize,
+                                                                           uint32_t fragCnt, uint64_t shape1) const
+{
+    Apace::Basic::FragmentParam<DIMS_NUM> param{};
+    param.assembleAxis = 0;
+    param.assembledShape[0] = fragSize * fragCnt;
+    param.assembledShape[1] = shape1;
+    param.fragmentSize = fragSize;
+    param.realFragmentSize = realFragSize;
+    param.fragmentCnt = fragCnt;
+    return param;
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::BuildFragmentTensors(
+    const Params& params)
+{
+    const auto& fp = params.fragParams;
+
+    for (uint32_t r = 0; r < fp.rankSize; ++r) {
+        cFragAddrs_[r] = params.cGM + static_cast<uint64_t>(r) * fp.mPerRank * params.cBytesPerM;
+    }
+
+    tileMDataStride_ = static_cast<uint64_t>(fp.tileM) * params.dataBytesPerMRow;
+    tileMCStride_ = static_cast<uint64_t>(fp.tileM) * params.cBytesPerM;
+
+    // HEAD：自身数据，单 fragment tensor。
+    headAddrListA_[0] = params.aGM;
+    headAddrListC_[0] = cFragAddrs_[fp.rankId];
+    headFragA_ = Apace::Basic::MakeFragmentTensor<DIMS_NUM, MAX_FRAG, MakeLayoutA, AType>(
+        MakeFragParam(fp.headRows, fp.headRows, 1, fp.k), headAddrListA_);
+    headFragC_ = Apace::Basic::MakeFragmentTensor<DIMS_NUM, MAX_FRAG, MakeLayoutC, CType>(
+        MakeFragParam(fp.headRows, fp.headRows, 1, fp.n), headAddrListC_);
+    // main / tail 的 fragment tensor 延迟到首次使用时构建，构建开销被 comm wait 掩盖。
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::EnsureWinRankBasesReady(
+    const Params& params)
+{
+    if (winBasesReady_) {
+        return;
+    }
+    const auto& fp = params.fragParams;
+    for (uint32_t r = 0; r < fp.rankSize; ++r) {
+        winDataRankBase_[r] = params.winDataBase + static_cast<uint64_t>(r) * fp.mPerRank * params.dataBytesPerMRow;
+    }
+    winBasesReady_ = true;
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::BuildMainFragment(
+    const Params& params, uint32_t roundIdx)
+{
+    EnsureWinRankBasesReady(params);
+    const auto& fp = params.fragParams;
+
+    curRoundDataOff_ = static_cast<uint64_t>(roundIdx) * tileMDataStride_;
+    curRoundCOff_ = static_cast<uint64_t>(roundIdx) * tileMCStride_;
+
+    uint32_t fragIdx = 0;
+    for (uint32_t r = 0; r < fp.rankSize; ++r) {
+        if (r == fp.rankId) {
+            continue;
+        }
+        mainAddrListA_[fragIdx] = winDataRankBase_[r] + curRoundDataOff_;
+        mainAddrListC_[fragIdx] = cFragAddrs_[r] + curRoundCOff_;
+        fragIdx++;
+    }
+    curMainA_ = Apace::Basic::MakeFragmentTensor<DIMS_NUM, MAX_FRAG, MakeLayoutA, AType>(
+        MakeFragParam(fp.tileM, fp.tileM, fp.rankSize - 1, fp.k), mainAddrListA_);
+    curMainC_ = Apace::Basic::MakeFragmentTensor<DIMS_NUM, MAX_FRAG, MakeLayoutC, CType>(
+        MakeFragParam(fp.tileM, fp.tileM, fp.rankSize - 1, fp.n), mainAddrListC_);
+    curMainRoundIdx_ = roundIdx;
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::BuildTailFragment(
+    const Params& params)
+{
+    EnsureWinRankBasesReady(params);
+    const auto& fp = params.fragParams;
+
+    uint64_t tailRowOff = fp.headRows;
+    uint64_t tailDataOff = tailRowOff * params.dataBytesPerMRow;
+    uint64_t tailCOff = tailRowOff * params.cBytesPerM;
+
+    for (uint32_t r = 0; r < fp.rankSize; ++r) {
+        if (r == fp.rankId) {
+            tailAddrListA_[r] = params.aGM + tailDataOff;
+        } else {
+            tailAddrListA_[r] = winDataRankBase_[r] + tailDataOff;
+        }
+        tailAddrListC_[r] = cFragAddrs_[r] + tailCOff;
+    }
+    // fragmentSize=paddedTailM：每 fragment 在 assembled 虚拟空间的行跨度（与调度域 R×paddedTailM 匹配）；
+    // realFragmentSize=tailM：C 写抑制语义——FragmentSliceCopy<true>（ScatterL0C2GM → L0C→GM 散射）按
+    // realFragmentSize 双机制抑制：fragment 内 fragCoord≥tailM 的整段 continue 跳过 + 尾段 copyShape 截断
+    // 到 remain（fragment_tensor.h FragmentSliceCopy isScatter 分支）——padding 行（paddedTailM−tailM≤15 行）
+    // 的 mmad 垃圾结果不落 C，每 rank 段仅写前 tailM 行，输出 m·R 行覆盖不变量保持。
+    tailFragA_ = Apace::Basic::MakeFragmentTensor<DIMS_NUM, MAX_FRAG, MakeLayoutA, AType>(
+        MakeFragParam(fp.paddedTailM, fp.tailM, fp.rankSize, fp.k), tailAddrListA_);
+    tailFragC_ = Apace::Basic::MakeFragmentTensor<DIMS_NUM, MAX_FRAG, MakeLayoutC, CType>(
+        MakeFragParam(fp.paddedTailM, fp.tailM, fp.rankSize, fp.n), tailAddrListC_);
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline void AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::UpdateMainRoundAddrs(
+    const Params& params, uint32_t roundIdx)
+{
+    const auto& fp = params.fragParams;
+    // 滑窗交换调度下同一核的 MAIN 轮次访问顺序不保证单调（可先高轮次后低轮次回退），
+    // 增量 delta = roundIdx - curMainRoundIdx_ 为无符号减法，回退时下溢得到野地址；
+    // 改为按 roundIdx 绝对计算偏移（与 BuildMainFragment 同口径），任意顺序均正确。
+    curRoundDataOff_ = static_cast<uint64_t>(roundIdx) * tileMDataStride_;
+    curRoundCOff_ = static_cast<uint64_t>(roundIdx) * tileMCStride_;
+
+    uint32_t fragIdx = 0;
+    for (uint32_t r = 0; r < fp.rankSize; ++r) {
+        if (r == fp.rankId) {
+            continue;
+        }
+        mainAddrListA_[fragIdx] = winDataRankBase_[r] + curRoundDataOff_;
+        mainAddrListC_[fragIdx] = cFragAddrs_[r] + curRoundCOff_;
+        fragIdx++;
+    }
+    curMainA_.UpdateAddrList(mainAddrListA_);
+    curMainC_.UpdateAddrList(mainAddrListC_);
+    curMainRoundIdx_ = roundIdx;
+}
+
+template <typename AType, typename BType, typename CType, typename CommPolicy, bool TransB>
+__aicore__ inline typename AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::TileCtx
+AllGatherBmmKernel<AType, BType, CType, CommPolicy, TransB>::ResolveTileCtx(int64_t mPos, int64_t headMainRows,
+                                                                            int64_t mainRoundRows,
+                                                                            int64_t mainSectionRows, uint32_t rankSize,
+                                                                            uint32_t commTurn) const
+{
+    TileCtx ctx{};
+    if (mPos < headMainRows) {
+        ctx.dependTileIdx = 0;
+        ctx.region = HEAD;
+        ctx.regionMPos = mPos;
+        ctx.fragA = &headFragA_;
+        ctx.fragC = &headFragC_;
+        ctx.rankCnt = static_cast<uint64_t>(rankSize - 1);
+    } else if (mPos < headMainRows + mainSectionRows) {
+        int64_t relPos = mPos - headMainRows;
+        ctx.roundIdx = static_cast<uint32_t>(relPos / mainRoundRows);
+        ctx.dependTileIdx = ctx.roundIdx + 1;
+        ctx.region = MAIN;
+        ctx.regionMPos = relPos % mainRoundRows;
+        ctx.fragA = &curMainA_;
+        ctx.fragC = &curMainC_;
+        ctx.rankCnt = static_cast<uint64_t>(rankSize - 1);
+    } else {
+        ctx.dependTileIdx = commTurn;
+        ctx.region = TAIL;
+        ctx.regionMPos = mPos - headMainRows - mainSectionRows;
+        ctx.fragA = &tailFragA_;
+        ctx.fragC = &tailFragC_;
+        ctx.rankCnt = static_cast<uint64_t>(rankSize);
+    }
+    return ctx;
+}
+
+} // namespace Apace
