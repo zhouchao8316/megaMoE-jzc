@@ -141,6 +141,29 @@ _op_cpp_files = [
             "moe_shared_jetty_context.h",
         ),
     ),
+    (
+        os.path.join("common", "mega_moe_tiling_a2a3.h"),
+        os.path.join(
+            OPS_TRANSFORMER_ROOT,
+            "mc2",
+            "mega_moe",
+            "op_kernel",
+            "arch22",
+            "mega_moe_tiling_a2a3.h",
+        ),
+    ),
+    (
+        os.path.join("common", "moe_permute_prologue", "moe_permute_prologue_tiling.h"),
+        os.path.join(
+            OPS_TRANSFORMER_ROOT,
+            "mc2",
+            "mega_moe",
+            "op_kernel",
+            "arch22",
+            "moe_permute_prologue",
+            "moe_permute_prologue_tiling.h",
+        ),
+    ),
 ]
 _op_locations = {}
 

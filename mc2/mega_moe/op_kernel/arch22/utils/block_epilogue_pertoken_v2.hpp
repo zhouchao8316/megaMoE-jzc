@@ -85,6 +85,9 @@ template <>
 struct PerTokenV2RouteState<true> {
     int64_t offsetWinOutD{0};
     int32_t serverId{0};
+    uint32_t domainSize{0};
+    uint32_t crossDomainFactor{1};
+    uint32_t serverRankSize{SERVER_RANK_SIZE_A2};
 
     CATLASS_DEVICE PerTokenV2RouteState() {}
 
@@ -278,7 +281,10 @@ public:
         LayoutC layoutGM2{lenData, actualBlockShape.n(), params.n2};
         LayoutC layoutUB2{lenData, actualBlockShape.n(), n0};
         if constexpr (IS_A2) {
-            bool isCrossServer = (dstEpIdx / SERVER_RANK_SIZE_A2) != params.serverId;
+            const uint32_t effServerRankSize =
+                (params.serverRankSize > 0U) ? params.serverRankSize : SERVER_RANK_SIZE_A2;
+            bool isCrossServer = (static_cast<uint32_t>(dstEpIdx) / effServerRankSize) !=
+                                 static_cast<uint32_t>(params.serverId);
             if (isCrossServer) {
                 AscendC::GlobalTensor<ElementD> gmLocalWindowsOut;
                 gmLocalWindowsOut.SetGlobalBuffer(
@@ -288,7 +294,17 @@ public:
                 auto gmTileLocal = gmLocalWindowsOut[gmSrcOffset];
                 copyUbToGmD(gmTileLocal, ubTile[tileOffset * n0], layoutGM2, layoutUB2);
             } else {
-                copyUbToGmD(gmTileD, ubTile[tileOffset * n0], layoutGM2, layoutUB2);
+                const bool isCrossDom =
+                    (params.crossDomainFactor > 1U) && (params.domainSize > 0U) &&
+                    ((static_cast<uint32_t>(dstEpIdx) / params.domainSize) !=
+                     (static_cast<uint32_t>(params.rank) / params.domainSize));
+                const uint32_t reps = isCrossDom ? params.crossDomainFactor : 1U;
+                for (uint32_t r = 0U; r < reps; ++r) {
+                    copyUbToGmD(gmTileD, ubTile[tileOffset * n0], layoutGM2, layoutUB2);
+                    if (r + 1U < reps) {
+                        AscendC::PipeBarrier<PIPE_MTE3>();
+                    }
+                }
             }
         } else {
             copyUbToGmD(gmTileD, ubTile[tileOffset * n0], layoutGM2, layoutUB2);

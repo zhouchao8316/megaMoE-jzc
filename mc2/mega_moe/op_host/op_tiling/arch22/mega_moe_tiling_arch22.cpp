@@ -142,8 +142,28 @@ constexpr int64_t MOE_PERMUTE_CHUNK = Mc2Tiling::MEGA_MOE_PERMUTE_CHUNK;
 static bool CanUseBatchedDispatch(const gert::TilingContext* context, const MegaMoeA2A3TilingData& info,
                                   uint32_t archCode)
 {
+    if (const char* env = std::getenv("MEGAMOE_DISABLE_BATCHED_DISPATCH"); env != nullptr && env[0] == '1') {
+        return false;
+    }
     if (archCode != SOC_ASCEND910B && archCode != SOC_ASCEND910_93) {
         return false;
+    }
+    const bool isFlat = MegaMoeConfig::BaseCommAlgCode(info.commAlgCode) == MegaMoeConfig::COMM_ALG_FLAT;
+    const uint32_t effServerRankSize = info.serverRankSize > 0U ? info.serverRankSize : 8U;
+    if (isFlat) {
+        // Flat BatchedDispatch uses same-server HCCS IPC in PublishExpertBatch and still honors crossDomainFactor
+        // in both SendSameServerTokens and BlockEpiloguePertokenV2; only disable when ranks span physical servers.
+        if (archCode == SOC_ASCEND910B && info.epWorldSize > effServerRankSize) {
+            return false;
+        }
+    } else {
+        // Tier-2 intra-domain dispatch uses same-server HCCS IPC when domainSize <= serverRankSize.
+        if (archCode != SOC_ASCEND910B || info.isW4A8 != 0U) {
+            return false;
+        }
+        if (info.domainSize == 0U || info.domainSize > effServerRankSize) {
+            return false;
+        }
     }
     const auto* xDesc = context->GetInputDesc(X_INDEX);
     const auto* yDesc = context->GetOutputDesc(OUTPUT_Y_INDEX);
@@ -183,12 +203,21 @@ static uint64_t CalcMaskWorkspaceAddon(uint64_t bs, uint64_t topK, uint64_t worl
 
 static int64_t CalcLeastCclBufferSize(int64_t maxRecvTokenNum, int64_t h, int64_t epWorldSize, int64_t expertPerRank,
                                       bool isQuantRouting, bool isW4A8, bool isA3, int64_t bs, int64_t topK,
-                                      int64_t permuteChunk)
+                                      int64_t permuteChunk, uint32_t commAlgCode = 0U, uint32_t domainSize = 0U,
+                                      uint32_t numMaxTokensPerRank = 0U)
 {
     // ccl buff的承载的数据块 1（winIn）：
     // TPE = epWorldSize × CeilAlign(epWorldSize × MAX_EXPERT_PER_RANK + 1, 128) × 4B
     int64_t offsetTokenPerExpert = epWorldSize * ops::CeilAlign(epWorldSize * MAX_EXPERT_PER_RANK + 1, ALIGN_128) *
                                    static_cast<int64_t>(sizeof(int32_t));
+
+    if (!isA3 && !isW4A8 && MegaMoeConfig::BaseCommAlgCode(commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+        const auto t2 = MegaMoeConfig::CalcTier2PeermemLayout(
+            maxRecvTokenNum, h, epWorldSize, static_cast<int64_t>(domainSize), bs,
+            static_cast<int64_t>(numMaxTokensPerRank), topK, commAlgCode, isQuantRouting);
+        int64_t offsetFlag = epWorldSize * ALIGN_512 + epWorldSize * MAX_EXPERT_PER_RANK * 64 + epWorldSize * 64;
+        return std::max(t2.winInFrontEnd, t2.winOutFrontEnd) + offsetTokenPerExpert + offsetFlag;
+    }
 
     // ccl buff的承载的数据块 2：
     // ============================== winIn ==============================
@@ -238,7 +267,10 @@ static int64_t CalcLeastCclBufferSize(int64_t maxRecvTokenNum, int64_t h, int64_
         // A3 need self state
         offsetFlag = std::max(epWorldSize * ALIGN_512, SYNC_STATE_RESERVED_SIZE);
     }
-    return offsetTokenPerExpert + offsetTensor + offsetFlag + RESERVED_SPACE_SIZE;
+    const int64_t frontReserve = (!isA3 && domainSize > 0U)
+                                     ? MegaMoeConfig::CalcTier2SyncRegionEnd(epWorldSize, static_cast<int64_t>(domainSize))
+                                     : RESERVED_SPACE_SIZE;
+    return offsetTokenPerExpert + offsetTensor + offsetFlag + frontReserve;
 }
 
 static bool CanUseA3MaskRouting(const MegaMoeA2A3TilingData& info)
@@ -1364,8 +1396,9 @@ static ge::graphStatus CheckSharedGateWeight(gert::TilingContext* context, ge::D
                                              ge::Format routedWeightFormat, uint32_t& n, ge::DataType& weightDataType,
                                              ge::Format& weightFormat)
 {
-    OP_TILING_CHECK(mc2tiling::GetSocVersion(context) != "Ascend910_93",
-                    OP_LOGE(K_OP_NAME, "Shared experts are supported only on Ascend910_93 for Arch22."),
+    const std::string socVer = mc2tiling::GetSocVersion(context);
+    OP_TILING_CHECK(socVer != "Ascend910_93" && socVer != "Ascend910B",
+                    OP_LOGE(K_OP_NAME, "Shared experts are supported only on Ascend910_93 and Ascend910B for Arch22."),
                     return GRAPH_FAILED);
 
     const auto sharedW1Desc = context->GetDynamicInputDesc(SHARED_WEIGHT1_INDEX, 0);
@@ -1374,6 +1407,9 @@ static ge::graphStatus CheckSharedGateWeight(gert::TilingContext* context, ge::D
         sharedW1Desc == nullptr || sharedW1Shape == nullptr || sharedW1Shape->GetStorageShape().GetDimNum() != TWO_DIMS,
         OP_LOGE(K_OP_NAME, "Shared weight1 must be a 2D expert tensor."), return GRAPH_FAILED);
     weightDataType = sharedW1Desc->GetDataType();
+    OP_TILING_CHECK(socVer == "Ascend910B" && weightDataType == ge::DT_INT4,
+                    OP_LOGE(K_OP_NAME, "Ascend910B shared experts support BF16 or INT8 weights only; INT4 is not implemented."),
+                    return GRAPH_FAILED);
     weightFormat = static_cast<ge::Format>(ge::GetPrimaryFormat(sharedW1Desc->GetStorageFormat()));
     OP_TILING_CHECK(weightFormat != routedWeightFormat,
                     OP_LOGE(K_OP_NAME, "Shared/routed weight formats must match; dtype and I may differ."),
@@ -1381,9 +1417,9 @@ static ge::graphStatus CheckSharedGateWeight(gert::TilingContext* context, ge::D
     const int64_t sharedN = sharedW1Shape->GetStorageShape().GetDim(1);
     OP_TILING_CHECK(sharedN < 2 * MIN_INTERMEDIATE_HIDDEN || sharedN % (2 * INTERMEDIATE_HIDDEN_ALIGN) != 0,
                     OP_LOGE(K_OP_NAME, "Shared I must be >= 256 and aligned to 128."), return GRAPH_FAILED);
-    OP_TILING_CHECK(mc2tiling::GetSocVersion(context) != "Ascend910_93" &&
+    OP_TILING_CHECK(socVer != "Ascend910_93" && socVer != "Ascend910B" &&
                         (sharedN != n || weightDataType != routedWeightDataType || weightFormat != routedWeightFormat),
-                    OP_LOGE(K_OP_NAME, "Independent shared dtype/I requires A3."), return GRAPH_FAILED);
+                    OP_LOGE(K_OP_NAME, "Independent shared dtype/I requires A3 or A2."), return GRAPH_FAILED);
     n = static_cast<uint32_t>(sharedN);
     OP_TILING_CHECK(
         weightDataType != ge::DT_BF16 && weightDataType != ge::DT_INT8 && weightDataType != ge::DT_INT4,
@@ -1719,8 +1755,8 @@ static ge::graphStatus MegaMoeA2A3GetPlatformInfoAndSetTiling(gert::TilingContex
     return ge::GRAPH_SUCCESS;
 }
 
-// 表示通信亲和内存布局算法，当前版本仅支持 ""。
-static ge::graphStatus MegaMoeA2A3CommAlg(const gert::TilingContext* context)
+// 解析通信拓扑与两层压缩配置："" / "flat[:d=4:f=8]" / "tier2_bf16[:d=4:f=8]" / "tier2_84f8[:d=4:f=8]" / "tier2_f8f8[:d=4:f=8]"
+static ge::graphStatus MegaMoeA2A3CommAlg(const gert::TilingContext* context, MegaMoeA2A3TilingData& info)
 {
     auto attrs = context->GetAttrs();
     OP_TILING_CHECK(attrs == nullptr, OP_LOGE_WITHOUT_REPORT(K_INNER_DEBUG, "Failed to get operator attributes."),
@@ -1728,11 +1764,46 @@ static ge::graphStatus MegaMoeA2A3CommAlg(const gert::TilingContext* context)
     auto commAlg = attrs->GetAttrPointer<char>(static_cast<int>(ATTR_COMM_ALG_INDEX));
     OP_TILING_CHECK(commAlg == nullptr, OP_LOGE_WITH_INVALID_INPUT(K_OP_NAME, "comm_alg"), return ge::GRAPH_FAILED);
 
-    if (strlen(commAlg) > 0) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(K_OP_NAME, "comm_alg", commAlg, "empty string");
+    const auto spec = MegaMoeConfig::ParseCommAlgSpec(commAlg, info.epWorldSize);
+    if (!spec.valid) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            K_OP_NAME, "comm_alg", commAlg,
+            "empty string or valid flat/tier2_bf16/tier2_bf16card/tier2_bf16fp32/tier2_84f8/tier2_f8f8[:d=<dom>:f=<factor>][:rdma|:pathb] spec");
         return ge::GRAPH_FAILED;
     }
 
+    if (MegaMoeConfig::BaseCommAlgCode(spec.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT ||
+        spec.crossDomainFactor > 1U) {
+        std::string socVersion = mc2tiling::GetSocVersion(context);
+        OP_TILING_CHECK(socVersion != "Ascend910B",
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(K_OP_NAME, "comm_alg", commAlg,
+                                                              "tier2 / cross_domain_factor requires Ascend910B"),
+                        return ge::GRAPH_FAILED);
+        OP_TILING_CHECK(info.isW4A8 != 0U,
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                            K_OP_NAME, "comm_alg", commAlg,
+                            "tier2 / cross_domain_factor supports A16W16 and W8A8 (non-W4A8) only"),
+                        return ge::GRAPH_FAILED);
+    }
+
+    info.commAlgCode = spec.commAlgCode;
+    info.domainSize = spec.domainSize;
+    info.crossDomainFactor = spec.crossDomainFactor;
+    info.serverRankSize = spec.serverRankSize;
+
+    // Auto-lower Tier-2 -> flat for small b_local (<= 32 when flat BatchedDispatch is available, else <= 8;
+    // set MEGAMOE_TIER2_LOWER_FLAT_MAX_BS=0 to disable).
+    // Preserves domainSize / crossDomainFactor / serverRankSize so slow-net modeling and Tier-2 sync reservation stay intact.
+    if (MegaMoeConfig::BaseCommAlgCode(spec.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+        const uint32_t effSrvRanks = info.serverRankSize > 0U ? info.serverRankSize : 8U;
+        int64_t lowerMaxBs = (info.epWorldSize <= effSrvRanks) ? 32 : 8;
+        if (const char* envVal = std::getenv("MEGAMOE_TIER2_LOWER_FLAT_MAX_BS")) {
+            lowerMaxBs = std::atoi(envVal);
+        }
+        if (lowerMaxBs > 0 && static_cast<int64_t>(info.M) <= lowerMaxBs) {
+            info.commAlgCode = MegaMoeConfig::COMM_ALG_FLAT;
+        }
+    }
     return ge::GRAPH_SUCCESS;
 }
 
@@ -1754,12 +1825,13 @@ static ge::graphStatus MegaMoeA2A3CheckHcclBuffSize(const gert::TilingContext* c
     std::string socVersion = mc2tiling::GetSocVersion(context);
     bool isA3 = (socVersion == "Ascend910_93");
     info.useBatchedDispatch = CanUseBatchedDispatch(context, info, isA3 ? SOC_ASCEND910_93 : SOC_ASCEND910B) ? 1U : 0U;
-    const int64_t permuteChunk = MegaMoeConfig::GetPermuteChunk(info.useBatchedDispatch != 0U);
+    const int64_t permuteChunk =
+        MegaMoeConfig::GetEffectiveChunkCap(info.commAlgCode, epWorldSize, info.domainSize, info.useBatchedDispatch != 0U);
     SetRecvRoundBudget(info, socVersion, permuteChunk);
 
-    int64_t leastCclBufferSize =
-        CalcLeastCclBufferSize(maxRecvTokenNum, h, epWorldSize, expertPerRank, isQuantRouting, isW4A8, isA3,
-                               static_cast<int64_t>(info.M), static_cast<int64_t>(info.topK), permuteChunk);
+    int64_t leastCclBufferSize = CalcLeastCclBufferSize(
+        maxRecvTokenNum, h, epWorldSize, expertPerRank, isQuantRouting, isW4A8, isA3, static_cast<int64_t>(info.M),
+        static_cast<int64_t>(info.topK), permuteChunk, info.commAlgCode, info.domainSize, info.numMaxTokensPerRank);
 
     int64_t leastTotalCclBufferSize = leastCclBufferSize * 2;
     OP_TILING_CHECK(cclBufferSize < leastCclBufferSize,
@@ -1875,14 +1947,14 @@ static ge::graphStatus MegaMoeA2A3CheckOutputTensor(gert::TilingContext* context
 
 static ge::graphStatus CheckAndSetCommonTiling(gert::TilingContext* context, MegaMoeA2A3TilingData& info)
 {
-    OP_TILING_CHECK(MegaMoeA2A3CommAlg(context) != ge::GRAPH_SUCCESS,
-                    OP_LOGE_WITHOUT_REPORT(K_INNER_DEBUG, "MegaMoeA2A3 CheckCommAlg Failed"), return ge::GRAPH_FAILED);
     OP_TILING_CHECK(MegaMoeA2A3CheckShapeAndSetTiling(context, info) != ge::GRAPH_SUCCESS,
                     OP_LOGE_WITHOUT_REPORT(K_INNER_DEBUG, "MegaMoeA2A3 CheckShapeAndSetTiling Failed"),
                     return ge::GRAPH_FAILED);
     OP_TILING_CHECK(MegaMoeA2A3CheckAttrAndSetTiling(context, info) != ge::GRAPH_SUCCESS,
                     OP_LOGE_WITHOUT_REPORT(K_INNER_DEBUG, "MegaMoeA2A3 CheckAttrAndSetTiling Failed"),
                     return ge::GRAPH_FAILED);
+    OP_TILING_CHECK(MegaMoeA2A3CommAlg(context, info) != ge::GRAPH_SUCCESS,
+                    OP_LOGE_WITHOUT_REPORT(K_INNER_DEBUG, "MegaMoeA2A3 CheckCommAlg Failed"), return ge::GRAPH_FAILED);
     OP_TILING_CHECK(MegaMoeA2A3CheckOutputTensor(context, info) != ge::GRAPH_SUCCESS,
                     OP_LOGE_WITHOUT_REPORT(K_INNER_DEBUG, "MegaMoeA2A3 CheckOutputTensor Failed"),
                     return ge::GRAPH_FAILED);
@@ -1982,9 +2054,19 @@ static void SetA2WorkspaceSize(const MegaMoeA2A3TilingData& info, uint32_t n2, u
     const int64_t alignedExpertNum =
         ops::CeilAlign(static_cast<int64_t>(info.expertPerRank) * info.worldSize, static_cast<int64_t>(8));
     const uint64_t recvBudget = info.recvRoundBudget;
+    int64_t expandRows = std::min<int64_t>(info.M, permuteChunk);
+    MegaMoeConfig::Tier2PeermemLayout t2Peer{};
+    if (!info.isW4A8 && MegaMoeConfig::BaseCommAlgCode(info.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+        t2Peer = MegaMoeConfig::CalcTier2PeermemLayout(
+            static_cast<int64_t>(recvBudget), static_cast<int64_t>(info.K), static_cast<int64_t>(info.worldSize),
+            static_cast<int64_t>(info.domainSize), static_cast<int64_t>(info.M),
+            static_cast<int64_t>(info.numMaxTokensPerRank), static_cast<int64_t>(info.topK), info.commAlgCode,
+            info.isQuantRouting != 0U);
+        expandRows = t2Peer.effPoolTokens;
+    }
     megeMoeWorkspace =
         PERMUTE_MAX_CORES * alignedExpertNum * sizeof(int32_t) + // prologue 每核计数区（独立）
-        ops::CeilAlign(std::min<int64_t>(info.M, permuteChunk), static_cast<int64_t>(256)) * info.topK *
+        ops::CeilAlign(expandRows, static_cast<int64_t>(256)) * info.topK *
             sizeof(int32_t) + // expandedRowIdx（单 chunk，逐 chunk 复用）
         numChunks * paddedExpertNumAligned * info.worldSize * sizeof(int32_t) + // cumsum（按 chunk 独立，不复用）
         paddedExpertNumAligned * 2UL * sizeof(int32_t) +                        // SumBeforeRank ForDispatch/ForCombine
@@ -1996,6 +2078,15 @@ static void SetA2WorkspaceSize(const MegaMoeA2A3TilingData& info, uint32_t n2, u
     }
     if (info.isW4A8) {
         megeMoeWorkspace += recvBudget * std::max(info.N, n2) * sizeof(int16_t); // GMM1&2 Out
+    }
+    if (!info.isW4A8 && MegaMoeConfig::BaseCommAlgCode(info.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+        const int64_t poolYBytes = MegaMoeConfig::Tier2PoolYBytes(
+            info.commAlgCode, static_cast<int64_t>(info.domainSize), t2Peer.effPoolTokens,
+            static_cast<int64_t>(info.K));
+        const auto t2Ws = MegaMoeConfig::CalcTier2WorkspaceLayout(
+            static_cast<int64_t>(megeMoeWorkspace), t2Peer.effChunkTokens, t2Peer.effPoolTokens, t2Peer.numDomains,
+            static_cast<int64_t>(info.K), static_cast<int64_t>(info.topK), poolYBytes);
+        megeMoeWorkspace += static_cast<uint64_t>(t2Ws.totalAddonBytes);
     }
 }
 
@@ -2139,7 +2230,8 @@ static ge::graphStatus CalcSharedExpertWorkspace(MegaMoeA2A3TilingData& info, ui
         // Shared GMM1 C and GMM2 C are not live at the same time and reuse the
         // larger buffer. W4A8 uses two logical M rows for its high/low nibbles.
         const uint64_t msdFactor = info.sharedIsW4A8 != 0U ? 2UL : 1UL;
-        const bool sharedW8Pair = archCode == SOC_ASCEND910_93 && info.sharedIsQuant != 0U && info.sharedIsW4A8 == 0U &&
+        const bool sharedW8Pair = (archCode == SOC_ASCEND910_93 || archCode == SOC_ASCEND910B) &&
+                                  info.sharedIsQuant != 0U && info.sharedIsW4A8 == 0U &&
                                   info.sharedGmm2Bf16 == 0U;
         const uint64_t cElementSize = sharedW8Pair ? sizeof(int32_t) : sizeof(int16_t);
         const uint64_t sharedGmmBuffer = alignSharedBuffer(static_cast<uint64_t>(info.sharedExpertNum) * info.M *
@@ -2164,13 +2256,13 @@ static ge::graphStatus CalcSharedExpertWorkspace(MegaMoeA2A3TilingData& info, ui
             sharedExpertWorkspace +=
                 sharedInputBuffer + sharedInputScaleBuffer + sharedActivationScaleBuffer + sharedResultBuffer;
         }
-        if (archCode == SOC_ASCEND910_93) {
+        if (archCode == SOC_ASCEND910_93 || archCode == SOC_ASCEND910B) {
             OP_TILING_CHECK(info.sharedWorkspaceOffset > UINT64_MAX - (ALIGN_512 - 1),
-                            OP_LOGE(K_OP_NAME, "A3 shared workspace alignment overflow"), return ge::GRAPH_FAILED);
+                            OP_LOGE(K_OP_NAME, "Arch22 shared workspace alignment overflow"), return ge::GRAPH_FAILED);
             info.sharedWorkspaceOffset = alignSharedBuffer(info.sharedWorkspaceOffset);
             OP_TILING_CHECK(info.sharedWorkspaceOffset > UINT64_MAX - SYSTEM_NEED_WORKSPACE ||
                                 sharedExpertWorkspace > UINT64_MAX - SYSTEM_NEED_WORKSPACE - info.sharedWorkspaceOffset,
-                            OP_LOGE(K_OP_NAME, "A3 shared workspace size overflow"), return ge::GRAPH_FAILED);
+                            OP_LOGE(K_OP_NAME, "Arch22 shared workspace size overflow"), return ge::GRAPH_FAILED);
         }
     }
 
@@ -2193,7 +2285,8 @@ static RoutedWorkspaceResult CalcRoutedWorkspace(const MegaMoeA2A3TilingData& in
                            MegaMoeConfig::GetPermuteChunk(info.useBatchedDispatch != 0U));
     } else if (archCode == SOC_ASCEND910B) {
         SetA2WorkspaceSize(info, n2, k2, megeMoeWorkspace,
-                           MegaMoeConfig::GetPermuteChunk(info.useBatchedDispatch != 0U));
+                           MegaMoeConfig::GetEffectiveChunkCap(info.commAlgCode, info.epWorldSize, info.domainSize,
+                                                               info.useBatchedDispatch != 0U));
     }
 
     // ===== Mask 路由 =====
@@ -2265,7 +2358,17 @@ static ge::graphStatus MegaMoeA2A3TilingFuncImpl(gert::TilingContext* context)
 
     // 公共 tiling 统一在各特性增量算完后落库（见下方 StoreMegaMoeCommonTiling 调用）。
     Mc2Tiling::MoePermutePrologueTilingBase permuteTilingBase;
-    permuteTilingBase.DoTiling(info.M, info.topK, expertNum);
+    int64_t prologueM = info.M;
+    if (archCode == SOC_ASCEND910B && !info.isW4A8 &&
+        MegaMoeConfig::BaseCommAlgCode(info.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+        const auto t2Peer = MegaMoeConfig::CalcTier2PeermemLayout(
+            static_cast<int64_t>(info.recvRoundBudget), static_cast<int64_t>(info.K), static_cast<int64_t>(info.worldSize),
+            static_cast<int64_t>(info.domainSize), static_cast<int64_t>(info.M),
+            static_cast<int64_t>(info.numMaxTokensPerRank), static_cast<int64_t>(info.topK), info.commAlgCode,
+            info.isQuantRouting != 0U);
+        prologueM = std::max<int64_t>(prologueM, t2Peer.effPoolTokens);
+    }
+    permuteTilingBase.DoTiling(prologueM, info.topK, expertNum);
     initRoutingWorkspace = permuteTilingBase.workspaceSize_;
 
     // 4. workspace

@@ -45,6 +45,7 @@
 #include "unpermute/mc2_mega_moe_moe_token_unpermute.h"
 #include "utils/get_tensor_addr.hpp"
 #include "mega_moe_exception_dump_policy.h"
+#include "mega_moe_tier2_a2.hpp"
 
 namespace Catlass::Gemm::Kernel {
 
@@ -140,6 +141,11 @@ public:
         float activationParams2{Epilogue::SituActivation::DEFAULT_BETA};
         GM_ADDR contextGM{nullptr};
         GM_ADDR tilingGM{nullptr};
+        uint32_t commAlgCode{0};
+        uint32_t domainSize{0};
+        uint32_t crossDomainFactor{1};
+        uint32_t serverRankSize{SERVER_RANK_SIZE_A2};
+        uint32_t numMaxTokensPerRank{0};
 
         CATLASS_HOST_DEVICE Params() {}
 
@@ -202,6 +208,9 @@ public:
     // Batched dispatch preserves the arithmetic and row layout for each weight dtype.
     CATLASS_DEVICE static int64_t PermuteChunk(Params const& params)
     {
+        if (MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+            return MegaMoeConfig::GetEffectiveChunkCap(params.commAlgCode, params.EP, params.domainSize, false);
+        }
         return MegaMoeConfig::GetPermuteChunk(BatchedDispatch);
     }
 
@@ -367,7 +376,8 @@ private:
         qp_info_ = reinterpret_cast<__gm__ HcclAiRMAInfo*>(
             reinterpret_cast<__gm__ HcclA2CombineOpParam*>(shmem.WinContext_)->aiRMAInfo);
         const int32_t rank = RuntimeRank(params);
-        serverId_ = static_cast<int32_t>(rank / SERVER_RANK_SIZE_A2);
+        serverRankSize_ = (params.serverRankSize > 0U) ? params.serverRankSize : SERVER_RANK_SIZE_A2;
+        serverId_ = static_cast<uint32_t>(rank) / serverRankSize_;
         workspaceInfo = WorkspaceInfo(params);
         peermemInfo = PeermemInfo(params, shmem);
 
@@ -498,8 +508,19 @@ private:
                                              CopyOut& copyUbToGm, int32_t rank, int32_t dstEpIdx, int32_t groupIdx,
                                              Params const& params, bool publishFlag = true)
     {
-        Detail::CopyDispatchRows<BatchedDispatch ? DISPATCH_BATCH_ROWS : 1>(dst, src, bufT, rows, copyInNum, copyGmToUb,
-                                                                            copyUbToGm);
+        const bool slowCrossDom =
+            (params.commAlgCode == MegaMoeConfig::COMM_ALG_FLAT) && (params.crossDomainFactor > 1U) &&
+            (params.domainSize > 0U) &&
+            ((static_cast<uint32_t>(dstEpIdx) / params.domainSize) !=
+             (static_cast<uint32_t>(rank) / params.domainSize));
+        const uint32_t reps = slowCrossDom ? params.crossDomainFactor : 1U;
+        for (uint32_t r = 0U; r < reps; ++r) {
+            Detail::CopyDispatchRows<BatchedDispatch ? DISPATCH_BATCH_ROWS : 1>(dst, src, bufT, rows, copyInNum,
+                                                                                copyGmToUb, copyUbToGm);
+            if (r + 1U < reps) {
+                AscendC::PipeBarrier<PIPE_MTE3>();
+            }
+        }
 
         if (!publishFlag) {
             return;
@@ -539,7 +560,7 @@ private:
         }
         __gm__ int32_t* remoteFlag = reinterpret_cast<__gm__ int32_t*>(shmem(0, dstEpIdx) + peermemInfo.offsetFlag) +
                                      (rank * params.expertPerRank + groupIdx) * PeermemInfo::kFlagSlotI32;
-        if ((dstEpIdx / SERVER_RANK_SIZE_A2) == serverId_) {
+        if ((static_cast<uint32_t>(dstEpIdx) / serverRankSize_) == serverId_) {
             AscendC::PipeBarrier<PIPE_ALL>();
             gm_store(remoteFlag, FLAG_VALUE_MAGIC + 1);
             gm_dcci(reinterpret_cast<__gm__ uint8_t*>(remoteFlag));
@@ -670,7 +691,7 @@ private:
         AscendC::LocalTensor<T> bufT = resource.ubBuf.template GetBufferByByte<T>(0);
         AscendC::LocalTensor<float> bufScale = bufT[hiddenSize].template ReinterpretCast<float>();
 
-        int32_t dstServerId = dstEpIdx / SERVER_RANK_SIZE_A2;
+        int32_t dstServerId = static_cast<int32_t>(static_cast<uint32_t>(dstEpIdx) / serverRankSize_);
 
         using TType = Gemm::GemmType<T, layout::RowMajor>;
         using CopyGmToUb = Epilogue::Tile::CopyGm2Ub<ArchTag, TType>;
@@ -1211,20 +1232,14 @@ private:
             return;
         }
         const int32_t rank = RuntimeRank(params);
-        if constexpr (BatchedDispatch) {
-            // 发送视图：本 rank 的路由表（winIn TPE 的 srcRank=rank 槽，flat [dstEpIdx][g]，连续 EP*epr）
-            AscendC::DataCopyPad(ubTpeSendCache, tokenPerExpert[tokenPerExpertLayout(rank, 0, 0)],
-                                 {1, static_cast<uint16_t>(routeCacheNum * sizeof(int32_t)), 0, 0}, {});
-        } else {
-            // 发送视图：本 rank 的路由表。直接取 windowsOut（allgather 广播的数据源），
-            // 不再依赖 winIn 的 self-copy：全模型下观测到 self-copy 与广播值不一致，
-            // 发送侧会对 rows==0 的 cell 不发 flag，而接收侧 allgather 仍显示 rows>0。
-            AscendC::GlobalTensor<int32_t> tpeSendSrc;
-            tpeSendSrc.SetGlobalBuffer(
-                reinterpret_cast<__gm__ int32_t*>(shmem.windowsOutAddr() + peermemInfo.offsetPeerTokenPerExpert));
-            AscendC::DataCopyPad(ubTpeSendCache, tpeSendSrc[tokenPerExpertLayout(rank, 0, 0)],
-                                 {1, static_cast<uint16_t>(routeCacheNum * sizeof(int32_t)), 0, 0}, {});
-        }
+        // 发送视图：本 rank 的路由表。直接取 windowsOut（allgather 广播的数据源），
+        // 不再依赖 winIn 的 self-copy：全模型下观测到 self-copy 与广播值不一致，
+        // 发送侧会对 rows==0 的 cell 不发 flag，而接收侧 allgather 仍显示 rows>0。
+        AscendC::GlobalTensor<int32_t> tpeSendSrc;
+        tpeSendSrc.SetGlobalBuffer(
+            reinterpret_cast<__gm__ int32_t*>(shmem.windowsOutAddr() + peermemInfo.offsetPeerTokenPerExpert));
+        AscendC::DataCopyPad(ubTpeSendCache, tpeSendSrc[tokenPerExpertLayout(rank, 0, 0)],
+                             {1, static_cast<uint16_t>(routeCacheNum * sizeof(int32_t)), 0, 0}, {});
         // 接收视图：[srcEpIdx][g] = 各源 rank 发给本 rank 的计数（跨 srcEpIdx 取 rank 平面，
         // 与 A3 CacheRouteTablesToUb 相同的 2D DataCopyPad）
         AscendC::DataCopyPad(
@@ -1394,6 +1409,9 @@ private:
 
     CATLASS_DEVICE void SendExpertBatch(Params const& params, uint32_t firstGroup, uint32_t groups)
     {
+        const int32_t rank = RuntimeRank(params);
+        const bool isTier2 = MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT;
+        const uint32_t myDom = isTier2 ? (static_cast<uint32_t>(rank) / params.domainSize) : 0U;
         const uint32_t tasks = groups * params.EP;
         const uint32_t workers =
             Detail::DispatchWorkerCount(params.decodeFastPath, coreNum, tasks, DISPATCH_PEER_WORKERS);
@@ -1403,6 +1421,9 @@ private:
         src.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA*>(shmem.windowsOutAddr() + peermemInfo.offsetWinOutA));
         for (uint32_t task = coreIdx / workers; task < tasks; task += coreNum / workers) {
             const uint32_t peer = task % params.EP;
+            if (isTier2 && (peer / params.domainSize) != myDom) {
+                continue;
+            }
             const uint32_t group = firstGroup + task / params.EP;
             const uint32_t index = peer * params.expertPerRank + group;
             const uint32_t base = ubBatchSendBase.GetValue(index);
@@ -1426,8 +1447,13 @@ private:
 
     CATLASS_DEVICE void PublishExpertBatch(Params const& params, int32_t rank, uint32_t firstGroup, uint32_t groups)
     {
+        const bool isTier2 = MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT;
+        const uint32_t myDom = isTier2 ? (static_cast<uint32_t>(rank) / params.domainSize) : 0U;
         for (uint32_t peer = coreIdx; peer < params.EP; peer += coreNum) {
             if (peer == static_cast<uint32_t>(rank)) {
+                continue;
+            }
+            if (isTier2 && (peer / params.domainSize) != myDom) {
                 continue;
             }
             for (uint32_t group = firstGroup; group < firstGroup + groups; ++group) {
@@ -1446,11 +1472,17 @@ private:
 
     CATLASS_DEVICE void RecvExpertBatch(Params const& params, uint32_t firstGroup, uint32_t groups)
     {
+        const int32_t rank = RuntimeRank(params);
+        const bool isTier2 = MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT;
+        const uint32_t myDom = isTier2 ? (static_cast<uint32_t>(rank) / params.domainSize) : 0U;
         const uint32_t tasks = groups * params.EP;
         const uint32_t workers = Detail::DispatchWorkerCount(params.decodeFastPath, coreNum, tasks, RECV_PEER_WORKERS);
         const uint32_t worker = coreIdx % workers;
         for (uint32_t task = coreIdx / workers; task < tasks; task += coreNum / workers) {
             const uint32_t peer = task % params.EP;
+            if (isTier2 && (peer / params.domainSize) != myDom) {
+                continue;
+            }
             const uint32_t group = firstGroup + task / params.EP;
             const uint32_t index = peer * expertPerRankAligned + group;
             const uint32_t base = ubBatchRecvBase.GetValue(index);
@@ -1478,6 +1510,11 @@ private:
 
         for (int32_t dstEpIdx = static_cast<int32_t>(coreIdx); dstEpIdx < params.EP;
              dstEpIdx += static_cast<int32_t>(coreNum)) {
+            if (MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT &&
+                (dstEpIdx / static_cast<int32_t>(params.domainSize)) !=
+                    (rank / static_cast<int32_t>(params.domainSize))) {
+                continue;
+            }
             uint32_t arrIdx = static_cast<uint32_t>(dstEpIdx) / coreNum;
             uint32_t rowStart =
                 prevGroupSum1Arr[arrIdx] +
@@ -1501,6 +1538,11 @@ private:
         // RECV 阶段：各 core 并行等 epoch flag 后做 scale 分离
         for (int32_t srcEpIdx = static_cast<int32_t>(coreIdx); srcEpIdx < params.EP;
              srcEpIdx += static_cast<int32_t>(coreNum)) {
+            if (MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT &&
+                (srcEpIdx / static_cast<int32_t>(params.domainSize)) !=
+                    (rank / static_cast<int32_t>(params.domainSize))) {
+                continue;
+            }
             // rowStart2：srcEpIdx 的 token 在本 rank peer mem 中的起始行号
             uint32_t rowStart2 =
                 prevGroupSum2 +
@@ -1532,10 +1574,11 @@ private:
             MoeTokenUnpermuteTilingData tilingData;
             MoeTokenUnpermuteTiling(chunkTokens * topK, n2, topK, tilingData,
                                     useAllVectorCore ? coreNum : coreNum / AIV_PER_AIC);
-            KernelMoeTokenUnpermute<ElementD2, int32_t, float, true> kernelMoeTokenUnpermuteOp;
+            KernelMoeTokenUnpermute<ElementD2, int32_t, Tier2A2::TopkWeightElem, true> kernelMoeTokenUnpermuteOp;
             kernelMoeTokenUnpermuteOp.Init(
                 shmem() + peermemInfo.offsetD, workspaceInfo.expandedRowIdx,
-                reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ float*>(params.probs) + tokenBase * topK),
+                reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ Tier2A2::TopkWeightElem*>(params.probs) +
+                                          tokenBase * topK),
                 reinterpret_cast<GM_ADDR>(params.ptrOutput + tokenBase * hidden), &tilingData, useAllVectorCore);
             kernelMoeTokenUnpermuteOp.Process();
         }
@@ -1647,7 +1690,6 @@ private:
         CacheRouteTablesToUb(params);
 
         AccumulateExpertTokenNums(params, rank);
-        AscendC::SyncAll<true>();
     }
 
     CATLASS_DEVICE
@@ -1687,6 +1729,10 @@ private:
         epilogueParams.ubRouteStride = expertPerRankAligned;
         epilogueParams.ubTokenPerExpert = ubTpeRecvCache;
         epilogueParams.ubPreSumBeforeRank = ubPreSumCombineCache;
+        epilogueParams.domainSize = params.domainSize;
+        epilogueParams.crossDomainFactor =
+            (params.commAlgCode == MegaMoeConfig::COMM_ALG_FLAT) ? params.crossDomainFactor : 1U;
+        epilogueParams.serverRankSize = serverRankSize_;
 
         uint32_t n = params.problemShape.n();
         BlockEpilogue2 blockEpilogue2(resource, epilogueParams);
@@ -1703,7 +1749,7 @@ private:
 
     CATLASS_DEVICE
     void FinishChunkCombine(Params const& params, int64_t chunkTokens, int64_t topK, uint32_t n2, int64_t tokenBase,
-                            int64_t hidden)
+                            int64_t hidden, bool isLastChunk)
     {
         AscendC::SyncAll<true>();
         if constexpr (BatchedDispatch) {
@@ -1723,9 +1769,14 @@ private:
         }
         RunChunkUnpermute(params, chunkTokens, topK, n2, tokenBase, hidden);
 
-        // chunk 边界：unpermute 读完 D/expandedRowIdx 后才允许下一 chunk 覆盖
-        AscendC::SyncAll<true>();
-        if constexpr (!BatchedDispatch) {
+        // chunk 边界：unpermute 读完 D/expandedRowIdx 后才允许下一 chunk 覆盖；
+        // BatchedDispatch 的最后一个 chunk 无需尾部 SyncAll（kernel 退出自带同步）。
+        if constexpr (BatchedDispatch) {
+            if (!isLastChunk) {
+                AscendC::SyncAll<true>();
+            }
+        } else {
+            AscendC::SyncAll<true>();
             exceptionDump_.UpdateStage(MC2MegaMoeAdump::Stage::RESET_TOKEN_PER_EXPERT);
             ResetTokenPerExpert(params, params.EP * paddedExpertNumAligned);
             AscendC::SyncAll<true>();
@@ -1763,12 +1814,76 @@ private:
         for (int64_t chunkIdx = 0; chunkIdx < numChunks; ++chunkIdx) {
             const int64_t tokenBase = chunkIdx * permuteChunk;
             const int64_t chunkTokens = (bs - tokenBase) < permuteChunk ? (bs - tokenBase) : permuteChunk;
+            if (MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+                cumsumMM.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
+                    workspaceInfo.ptrcumsumMM +
+                    chunkIdx * static_cast<int64_t>(paddedExpertNumAligned) * params.EP * sizeof(int32_t)));
+
+                Tier2A2::ChunkRouteState routeState{};
+                Tier2A2::RunTier2RailDispatch<ArchTag, Params, IS_INT8>(
+                    resource, shmem, qp_info_, params, peermemInfo.t2, workspaceInfo.t2, chunkTokens, tokenBase, rank,
+                    serverId_, coreIdx, coreNum, routeState);
+
+                {
+                    using PrologueSrc = bfloat16_t;
+                    using PrologueDst = std::conditional_t<IS_INT8, int8_t, bfloat16_t>;
+                    using ProloguePolicy = std::conditional_t<IS_INT8, MoePermute::MoePermuteProloguePolicy,
+                                                              MoePermute::MoePermutePrologueNonQuantPolicy>;
+                    constexpr uint32_t TIER2_PROLOGUE_TAIL =
+                        COMPACT_DISPATCH_ROWS && BatchedDispatch ? BYTE_PER_BLK : ALIGN_512;
+                    typename MoePermute::MoePermutePrologue<
+                        PROLOGUE_UB_STAGES, ProloguePolicy, PrologueSrc, PrologueDst, false,
+                        static_cast<uint32_t>(MegaMoeConfig::TIER2_MAX_POOL_TOKENS), TIER2_PROLOGUE_TAIL>::Params
+                        prologueParams(routeState.totalPoolTokens, hidden, topK, params.expertPerRank * params.EP);
+                    MoePermute::MoePermutePrologue<PROLOGUE_UB_STAGES, ProloguePolicy, PrologueSrc, PrologueDst, false,
+                                                   static_cast<uint32_t>(MegaMoeConfig::TIER2_MAX_POOL_TOKENS),
+                                                   TIER2_PROLOGUE_TAIL>
+                        prologue(resource, prologueParams);
+                    AscendC::GlobalTensor<PrologueSrc> gmPoolX;
+                    gmPoolX.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ PrologueSrc*>(params.ptrWorkspace + workspaceInfo.t2.offsetPoolX));
+                    AscendC::GlobalTensor<int32_t> gmPoolIds;
+                    gmPoolIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
+                        params.ptrWorkspace + workspaceInfo.t2.offsetPoolTopkIds));
+                    AscendC::GlobalTensor<PrologueDst> gmPermExpandX;
+                    gmPermExpandX.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ PrologueDst*>(shmem.windowsOutAddr() + peermemInfo.offsetWinOutA));
+                    AscendC::GlobalTensor<int32_t> gmTokenPerExpert;
+                    gmTokenPerExpert.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(localTokenPerExpert));
+                    AscendC::GlobalTensor<int32_t> gmPermExpandRowIdx;
+                    gmPermExpandRowIdx.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspaceInfo.expandedRowIdx));
+                    prologue(gmPoolX, gmPoolIds, gmPermExpandX, gmPermExpandRowIdx, gmTokenPerExpert,
+                             params.ptrWorkspace, nullptr);
+                }
+                AscendC::SyncAll<true>();
+
+                Tier2A2::CrossRankAllGatherIntraDomain(
+                    resource, shmem, peermemInfo, tokenPerExpertLayout, tokenPerExpert,
+                    preSumBeforeRankForDispatch, preSumBeforeRankForCombine, qp_info_, localTokenPerExpertOffset,
+                    rank, coreIdx, coreNum, serverId_, paddedExpertNumAligned, params.EP, params.expertPerRank,
+                    static_cast<int32_t>(params.domainSize), serverRankSize_);
+                if (coreIdx == 0U) {
+                    GetCumsumForMMAIV(tokenPerExpert, cumsumMM, params.expertPerRank, params.EP);
+                }
+                AscendC::SyncAll<true>();
+                CacheRouteTablesToUb(params);
+                AccumulateExpertTokenNums(params, rank);
+
+                DispatchAndCombineExpertGroups(params, rank, n2);
+
+                const bool isLastChunk = (chunkIdx + 1 == numChunks);
+                Tier2A2::FinishTier2ChunkCombine<ArchTag, ElementD2, IS_INT8, BatchedDispatch>(
+                    resource, shmem, qp_info_, params, peermemInfo, peermemInfo.t2, workspaceInfo.t2,
+                    workspaceInfo.expandedRowIdx, tokenPerExpert, paddedExpertNumAligned, chunkTokens, tokenBase,
+                    rank, serverId_, coreIdx, coreNum, routeState, isLastChunk);
+                continue;
+            }
             // cumsumMM 每 chunk 指向独立缓冲区（不复用，规避跨 chunk cache 陈旧读）
             PrepareChunkRoutes(params, chunkIdx, chunkTokens, hidden, topK, tokenBase, localTokenPerExpert,
                                localTokenPerExpertOffset, rank);
             DispatchAndCombineExpertGroups(params, rank, n2);
 
-            FinishChunkCombine(params, chunkTokens, topK, n2, tokenBase, hidden);
+            FinishChunkCombine(params, chunkTokens, topK, n2, tokenBase, hidden, chunkIdx + 1 == numChunks);
         } // for chunkIdx
     }
 
@@ -1831,7 +1946,7 @@ private:
             if ((dstEpIdx % coreNum) != static_cast<int32_t>(coreIdx)) {
                 continue;
             }
-            if ((dstEpIdx / SERVER_RANK_SIZE_A2) == static_cast<int32_t>(serverId_)) {
+            if ((static_cast<uint32_t>(dstEpIdx) / serverRankSize_) == serverId_) {
                 continue;
             }
 
@@ -1905,9 +2020,14 @@ private:
                                    preSrcExpertSum, syncLoopIdx);
             }
 
-            if (Detail::CanSkipCombineExpertSync<BatchedDispatch>(params.EP, coreNum, DISPATCH_PEER_WORKERS)) {
-                // Single-server tiles write their disjoint destinations directly. Only RDMA posting
-                // needs all producers to finish an expert; Finalize and the caller's final barrier remain.
+            const bool isTier2Combine =
+                MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT;
+            const bool skipCombineSync =
+                (isTier2Combine && BatchedDispatch && params.domainSize <= serverRankSize_) ||
+                Detail::CanSkipCombineExpertSync<BatchedDispatch>(params.EP, coreNum, DISPATCH_PEER_WORKERS);
+            if (skipCombineSync) {
+                // Single-server (or Tier-2 intra-domain) tiles write their disjoint destinations directly.
+                // Only RDMA posting needs all producers to finish an expert; Finalize and the caller's final barrier remain.
                 preSrcExpertSum += currentExpertM;
                 startCoreIdx = (startCoreIdx + coreLoops) % aicCoreNum;
                 continue;
@@ -1935,6 +2055,7 @@ private:
         GM_ADDR ptrSumBeforeRankForDispatch;
         GM_ADDR ptrSumBeforeRankForCombine;
         __gm__ float* ptrSoftFlagBase;
+        MegaMoeConfig::Tier2WorkspaceLayout t2{};
 
         CATLASS_DEVICE
         WorkspaceInfo() {}
@@ -1951,11 +2072,19 @@ private:
             workspaceOffset +=
                 static_cast<uint64_t>(PERMUTE_MAX_CORES) * static_cast<uint64_t>(alignedE) * sizeof(int32_t);
 
-            // expandedRowIdx 按单 chunk 尺寸分配（逐 chunk 复用）
+            // expandedRowIdx 按单 chunk 尺寸分配（逐 chunk 复用；Tier2 模式按 effPoolTokens 扩容）
             expandedRowIdx = params.ptrWorkspace + workspaceOffset;
             const int64_t permuteChunk = PermuteChunk(params);
-            const int64_t chunkTokens = params.problemShape.m() < permuteChunk ? params.problemShape.m() : permuteChunk;
-            workspaceOffset += AlignUp(chunkTokens, 256) * params.topK * sizeof(int32_t);
+            int64_t expandRows = params.problemShape.m() < permuteChunk ? params.problemShape.m() : permuteChunk;
+            MegaMoeConfig::Tier2PeermemLayout t2Peer{};
+            if (MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+                t2Peer = MegaMoeConfig::CalcTier2PeermemLayout(
+                    static_cast<int64_t>(params.maxOutputSize), params.problemShape.k(), params.EP,
+                    params.domainSize, params.problemShape.m(), params.numMaxTokensPerRank, params.topK,
+                    params.commAlgCode, IS_INT8);
+                expandRows = t2Peer.effPoolTokens;
+            }
+            workspaceOffset += AlignUp(expandRows, 256) * params.topK * sizeof(int32_t);
 
             // cumsum 按 chunk 数分配多份（不复用），规避 AIC/AIV 跨 chunk 读取旧 cumsumMM 的
             // cache 陈旧问题。
@@ -1981,6 +2110,7 @@ private:
             workspaceOffset +=
                 params.maxOutputSize * (params.problemShape.k() > k2 ? params.problemShape.k() : k2) * sizeof(ElementA);
 
+            const uint64_t beforeSumOffset = workspaceOffset;
             ptrSumBeforeRankForDispatch = params.ptrWorkspace + workspaceOffset;
             workspaceOffset += paddedExpertNumAligned * sizeof(int32_t);
 
@@ -1988,6 +2118,17 @@ private:
             workspaceOffset += params.EP * sizeof(int32_t) * params.expertPerRank;
 
             ptrSoftFlagBase = reinterpret_cast<__gm__ float*>(params.ptrWorkspace + workspaceOffset);
+            if (MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+                const int64_t baseEnd = static_cast<int64_t>(
+                    beforeSumOffset + paddedExpertNumAligned * 2ULL * sizeof(int32_t) +
+                    static_cast<uint64_t>(params.EP) * 16ULL * sizeof(int32_t));
+                const int64_t poolYBytes = MegaMoeConfig::Tier2PoolYBytes(
+                    params.commAlgCode, static_cast<int64_t>(params.domainSize), t2Peer.effPoolTokens,
+                    static_cast<int64_t>(params.problemShape.k()));
+                t2 = MegaMoeConfig::CalcTier2WorkspaceLayout(
+                    baseEnd, t2Peer.effChunkTokens, t2Peer.effPoolTokens, t2Peer.numDomains,
+                    params.problemShape.k(), params.topK, poolYBytes);
+            }
         }
     };
 
@@ -2006,6 +2147,7 @@ private:
         int64_t offsetWinOutD; // D tensor in winOut (combine, outgoing FFN results)
         int64_t offsetAllgatherFlag;
         int64_t offsetWinOutPeerPerTokenScale; // per-token scale in winOut
+        MegaMoeConfig::Tier2PeermemLayout t2{};
 
         CATLASS_DEVICE
         PeermemInfoInt8() {}
@@ -2037,21 +2179,38 @@ private:
             int64_t tpeSize =
                 EP * AlignUp(EP * MAX_EXPERTS_PER_RANK + 1, ALIGN_128) * static_cast<int64_t>(sizeof(int32_t));
 
-            // WinIn: A/scale/D 从前向后；flag 紧贴 usableEnd，allgatherFlag/TPE 从后往前
-            offsetA = RESERVED_SPACE_SIZE;
-            offsetPeerPerTokenScale = offsetA + AAfterDispatchSize;
-            offsetD = offsetPeerPerTokenScale + offsetPerTokenScaleSize;
             offsetFlag = usableEnd - flagSize;
             offsetAllgatherFlag = offsetFlag - allgatherFlagSize;
             // winIn 与 winOut 共享同一 TPE 区域
             offsetPeerTokenPerExpert = offsetAllgatherFlag - tpeSize;
+
+            if (MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+                t2 = MegaMoeConfig::CalcTier2PeermemLayout(
+                    M, h, EP, params.domainSize, bs, params.numMaxTokensPerRank, topK, params.commAlgCode, true);
+                offsetA = t2.offsetA;
+                offsetPeerPerTokenScale = t2.offsetPeerPerTokenScale;
+                offsetD = t2.offsetD;
+                offsetWinOutA = t2.offsetWinOutA;
+                offsetWinOutPeerPerTokenScale = t2.offsetWinOutPeerPerTokenScale;
+                offsetWinOutD = t2.offsetWinOutD;
+                return;
+            }
+
+            // WinIn: A/scale/D 从前向后；flag 紧贴 usableEnd，allgatherFlag/TPE 从后往前
+            // 若可能与 Tier-2 共用同一 symm_buffer（自动 lowering），避开前端 Tier-2 持久同步区（~1.5 KB）
+            const int64_t flatBaseOffset = (params.domainSize > 0U && params.crossDomainFactor > 1U)
+                                               ? MegaMoeConfig::CalcTier2SyncRegionEnd(EP, params.domainSize)
+                                               : RESERVED_SPACE_SIZE;
+            offsetA = flatBaseOffset;
+            offsetPeerPerTokenScale = offsetA + AAfterDispatchSize;
+            offsetD = offsetPeerPerTokenScale + offsetPerTokenScaleSize;
 
             // WinOut: A/scale/D 从前向后布局
             // INT8 发送区：单 chunk × topK × (h + RoutingPadding(params))，
             // 逐 chunk 复用，与 host winOut A 区下限公式一致
             const int64_t permuteChunk = PermuteChunk(params);
             int64_t ABeforeDispatchSize = (bs < permuteChunk ? bs : permuteChunk) * topK * (h + RoutingPadding(params));
-            offsetWinOutA = RESERVED_SPACE_SIZE;
+            offsetWinOutA = flatBaseOffset;
             offsetWinOutPeerPerTokenScale = offsetWinOutA + ABeforeDispatchSize;
             offsetWinOutD = offsetWinOutPeerPerTokenScale + offsetPerTokenScaleSize;
         }
@@ -2070,6 +2229,7 @@ private:
         int64_t offsetAllgatherFlag;
         int64_t offsetWinOutA; // A tensor in winOut (dispatch, outgoing tokens)
         int64_t offsetWinOutD; // D tensor in winOut (combine, outgoing FFN results)
+        MegaMoeConfig::Tier2PeermemLayout t2{};
 
         // 每个 flag 槽占 16 个 int32（= 64B = 1 个 cache line），与 CrossRankSync 一致
         static constexpr int64_t kFlagSlotI32 = 16;
@@ -2106,18 +2266,32 @@ private:
             int64_t tpeSize =
                 EP * AlignUp(EP * MAX_EXPERTS_PER_RANK + 1, ALIGN_128) * static_cast<int64_t>(sizeof(int32_t));
 
-            // winIn == winOut：A/D 从前向后；flag/allgatherFlag/TPE 从后往前
-            offsetA = RESERVED_SPACE_SIZE;
-            offsetD = offsetA + AAfterDispatchSize;
             offsetFlag = usableEnd - flagSize;
             offsetAllgatherFlag = offsetFlag - allgatherFlagSize;
             offsetPeerTokenPerExpert = offsetAllgatherFlag - tpeSize;
+
+            if (MegaMoeConfig::BaseCommAlgCode(params.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+                t2 = MegaMoeConfig::CalcTier2PeermemLayout(
+                    M, h, EP, params.domainSize, bs, params.numMaxTokensPerRank, topK, params.commAlgCode, false);
+                offsetA = t2.offsetA;
+                offsetD = t2.offsetD;
+                offsetWinOutA = t2.offsetWinOutA;
+                offsetWinOutD = t2.offsetWinOutD;
+                return;
+            }
+
+            // winIn == winOut：A/D 从前向后；flag/allgatherFlag/TPE 从后往前
+            const int64_t flatBaseOffset = (params.domainSize > 0U && params.crossDomainFactor > 1U)
+                                               ? MegaMoeConfig::CalcTier2SyncRegionEnd(EP, params.domainSize)
+                                               : RESERVED_SPACE_SIZE;
+            offsetA = flatBaseOffset;
+            offsetD = offsetA + AAfterDispatchSize;
 
             // WinOut: A/D 从前向后布局（winIn == winOut，flag/TPE offset 复用 winIn）
             // ABeforeDispatchSize: dispatch 发送数据区（BF16，无 perTokenScale），原始token
             // 按单 chunk（不超过 bs）分配，逐 chunk 复用，与 host winOut A 区下限公式一致
             int64_t ABeforeDispatchSize = (bs < PERMUTE_CHUNK ? bs : PERMUTE_CHUNK) * topK * h * sizeof(int16_t);
-            offsetWinOutA = RESERVED_SPACE_SIZE;
+            offsetWinOutA = flatBaseOffset;
             offsetWinOutD = offsetWinOutA + ABeforeDispatchSize;
         }
     };
@@ -2132,6 +2306,7 @@ private:
     uint32_t coreNum;
 
     uint32_t serverId_ = 0;
+    uint32_t serverRankSize_ = SERVER_RANK_SIZE_A2;
 
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;

@@ -15,12 +15,12 @@
 #include <initializer_list>
 #include <limits>
 #include "aclnn_common.h"
-#if __has_include("aclnnop/mega_moe_tiling_a2a3.h")
-#include "aclnnop/mega_moe_tiling_a2a3.h"
+#if __has_include("../../op_kernel/arch22/mega_moe_tiling_a2a3.h")
+#include "../../op_kernel/arch22/mega_moe_tiling_a2a3.h"
 #elif __has_include("mega_moe_tiling_a2a3.h")
 #include "mega_moe_tiling_a2a3.h"
-#else
-#include "../../op_kernel/arch22/mega_moe_tiling_a2a3.h"
+#elif __has_include("aclnnop/mega_moe_tiling_a2a3.h")
+#include "aclnnop/mega_moe_tiling_a2a3.h"
 #endif
 #if __has_include("aclnnop/mega_moe_layout_arch92.h")
 #include "aclnnop/mega_moe_layout_arch92.h"
@@ -425,10 +425,10 @@ std::tuple<at::Tensor, at::Tensor> NpuMegaMoe(
                 "combine_comm_mode=1 with shared experts is not supported; set combine_comm_mode=0");
     at::TensorList sharedWeight1Ref = toTensorList(sharedWeight1);
     at::TensorList sharedWeight2Ref = toTensorList(sharedWeight2);
-    if (isA3) {
+    if (isArch22) {
         TORCH_CHECK(
             sharedWeight1Ref.size() <= A3_MAX_SHARED_EXPERT_NUM && sharedWeight2Ref.size() <= A3_MAX_SHARED_EXPERT_NUM,
-            "Atlas A3 supports at most ", A3_MAX_SHARED_EXPERT_NUM, " local shared experts per rank.");
+            "Atlas Arch22 supports at most ", A3_MAX_SHARED_EXPERT_NUM, " local shared experts per rank.");
     }
     at::TensorList sharedWeightScales1Ref = toTensorList(sharedWeightScales1);
     at::TensorList sharedWeightScales2Ref = toTensorList(sharedWeightScales2);
@@ -454,7 +454,7 @@ std::tuple<at::Tensor, at::Tensor> NpuMegaMoe(
 
     MegaMoeWeightList sharedWeight1Wrapper = MakeWeightList(sharedWeight1Ref, sharedWeight1RefDtype, isArch22);
     MegaMoeWeightList sharedWeight2Wrapper = MakeWeightList(sharedWeight2Ref, sharedWeight2RefDtype, isArch22);
-    if (isA3) {
+    if (isArch22) {
         // The ACL list conversion applies one dtype to every entry.
         CheckA3SharedWeightDtype(sharedWeight1Wrapper, "shared_l1_weights");
         CheckA3SharedWeightDtype(sharedWeight2Wrapper, "shared_l2_weights");
@@ -530,10 +530,23 @@ int64_t CeilDiv(int64_t val, int64_t divisor)
 }
 
 int64_t CalcLeastCclBufferSizeA2(int64_t maxRecvTokenNum, int64_t h, int64_t epWorldSize, bool isQuantRouting,
-                                 int64_t bs, int64_t topK, int64_t permuteChunk)
+                                 int64_t bs, int64_t topK, int64_t permuteChunk, uint32_t commAlgCode = 0U,
+                                 uint32_t domainSize = 0U)
 {
     int64_t offsetTokenPerExpert = epWorldSize * CeilAlign(epWorldSize * MAX_EXPERTS_PER_RANK_A2A3 + 1, ALIGN_128) *
                                    static_cast<int64_t>(sizeof(int32_t));
+
+    int64_t offsetFlag = epWorldSize * ALIGN_512;
+    offsetFlag += epWorldSize * MAX_EXPERTS_PER_RANK_A2A3 * 64LL;
+    offsetFlag += epWorldSize * 64LL;
+
+    if (MegaMoeConfig::BaseCommAlgCode(commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT) {
+        const auto t2 = MegaMoeConfig::CalcTier2PeermemLayout(
+            maxRecvTokenNum, h, epWorldSize, static_cast<int64_t>(domainSize), bs, bs, topK, commAlgCode,
+            isQuantRouting);
+        const int64_t leastBytes = std::max(t2.winInFrontEnd, t2.winOutFrontEnd) + offsetTokenPerExpert + offsetFlag;
+        return (leastBytes + MB_SIZE) / MB_SIZE;
+    }
 
     int64_t offsetAAfterDispatch =
         maxRecvTokenNum * (isQuantRouting ? (h + ALIGN_512) : h * static_cast<int64_t>(sizeof(int16_t)));
@@ -551,10 +564,6 @@ int64_t CalcLeastCclBufferSizeA2(int64_t maxRecvTokenNum, int64_t h, int64_t epW
     if (isQuantRouting) {
         offsetTensor += maxRecvTokenNum * static_cast<int64_t>(sizeof(float));
     }
-
-    int64_t offsetFlag = epWorldSize * ALIGN_512;
-    offsetFlag += epWorldSize * MAX_EXPERTS_PER_RANK_A2A3 * 64LL;
-    offsetFlag += epWorldSize * 64LL;
 
     return (offsetTokenPerExpert + offsetTensor + offsetFlag + RESERVED_SPACE_SIZE + MB_SIZE) / MB_SIZE;
 }
@@ -989,6 +998,18 @@ int64_t GetMegaMoeCclBufferSize(int64_t epWorldSize, int64_t moeExpertNum, int64
                     "combine_comm_mode=1 (combine dedup) currently supports only the W4A8 (A8W4-INT) quant "
                     "path on Atlas A3, which requires dispatch_quant_mode=2; set combine_comm_mode=0 otherwise");
 
+        const auto algSpec = MegaMoeConfig::ParseCommAlgSpec(commAlg.c_str(), static_cast<uint32_t>(epWorldSize));
+        TORCH_CHECK(algSpec.valid,
+                    "comm_alg must be empty or valid flat/tier2_bf16/tier2_bf16card/tier2_bf16fp32/tier2_84f8/tier2_f8f8[:d=<dom>:f=<factor>][:rdma|:pathb], got: ",
+                    commAlg);
+        if (MegaMoeConfig::BaseCommAlgCode(algSpec.commAlgCode) != MegaMoeConfig::COMM_ALG_FLAT ||
+            algSpec.crossDomainFactor > 1U) {
+            TORCH_CHECK(isA2, "tier2 / cross_domain_factor in comm_alg is supported on Ascend910B only, got: ", commAlg);
+            TORCH_CHECK(dispatchQuantMode == 0 || dispatchQuantMode == 2,
+                        "tier2 / cross_domain_factor in comm_alg requires dispatch_quant_mode=0 (A16W16) or 2 (W8A8), got: ",
+                        dispatchQuantMode);
+        }
+
         bool isQuantRouting = (dispatchQuantMode == 2 || dispatchQuantMode == 4);
         // max_recv_token_num 为 0 时自动计算为 bs * epWorldSize * min(topK, expertPerRank)，
         if (maxRecvTokenNum == 0) {
@@ -997,13 +1018,16 @@ int64_t GetMegaMoeCclBufferSize(int64_t epWorldSize, int64_t moeExpertNum, int64
         }
         // The sizing API has no output dtype. Reserve the batch chunk only for matching shapes.
         const auto platform = isA3 ? MegaMoeConfig::Platform::A3 : MegaMoeConfig::Platform::A2;
-        const bool matchesBatchShape = MegaMoeConfig::MatchesBatchedDispatchShape(
-            platform, hidden,
-            (intermediateHidden > 0 && intermediateHidden <= std::numeric_limits<int64_t>::max() / 2) ?
-                intermediateHidden * 2 :
-                0,
-            moeExpertNum, numTopk, epWorldSize);
-        const int64_t permuteChunk = MegaMoeConfig::GetPermuteChunk(matchesBatchShape);
+        const bool matchesBatchShape =
+            (algSpec.commAlgCode == MegaMoeConfig::COMM_ALG_FLAT && algSpec.crossDomainFactor <= 1U) &&
+            MegaMoeConfig::MatchesBatchedDispatchShape(
+                platform, hidden,
+                (intermediateHidden > 0 && intermediateHidden <= std::numeric_limits<int64_t>::max() / 2) ?
+                    intermediateHidden * 2 :
+                    0,
+                moeExpertNum, numTopk, epWorldSize);
+        const int64_t permuteChunk = MegaMoeConfig::GetEffectiveChunkCap(algSpec.commAlgCode, epWorldSize,
+                                                                         algSpec.domainSize, matchesBatchShape);
         if (isA3) {
             // Batch shapes cover the 1024-token dedup window, including its alignment and guard row.
             // Other shapes retain the larger of ordinary and dedup capacity to cover fallback.
@@ -1016,7 +1040,7 @@ int64_t GetMegaMoeCclBufferSize(int64_t epWorldSize, int64_t moeExpertNum, int64
             return masterMb;
         }
         return CalcLeastCclBufferSizeA2(maxRecvTokenNum, hidden, epWorldSize, isQuantRouting, numMaxTokensPerRank,
-                                        numTopk, permuteChunk);
+                                        numTopk, permuteChunk, algSpec.commAlgCode, algSpec.domainSize);
     }
 
     TORCH_CHECK(epWorldSize >= 2 && epWorldSize <= 1024, "ep_world_size only support in [2, 1024], but got ",

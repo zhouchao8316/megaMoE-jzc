@@ -496,8 +496,20 @@ MegaMoe<MegaMoeFunc>::CreateDispatchGeometry()
     layout::RowMajor layoutA2{static_cast<uint32_t>(m_), static_cast<uint32_t>(k2)};
     layout::VectorLayout layoutScale1{static_cast<uint32_t>(n_)};
     layout::VectorLayout layoutScale2{static_cast<uint32_t>(n2)};
+    uint32_t d2Rows = static_cast<uint32_t>(m_ * topK_);
+    if constexpr (IS_A2_ && !IsW4A8) {
+        if (common_.commAlgCode != MegaMoeConfig::COMM_ALG_FLAT) {
+            const auto t2 = MegaMoeConfig::CalcTier2PeermemLayout(
+                static_cast<int64_t>(maxOutputSize_), k_, epWorldSize_,
+                common_.domainSize > 0U ? static_cast<int64_t>(common_.domainSize) : static_cast<int64_t>(epWorldSize_ / 2),
+                m_, static_cast<int64_t>(common_.numMaxTokensPerRank), topK_, common_.commAlgCode);
+            if (static_cast<uint32_t>(t2.effPoolTokens * topK_) > d2Rows) {
+                d2Rows = static_cast<uint32_t>(t2.effPoolTokens * topK_);
+            }
+        }
+    }
     layout::RowMajor layoutD1{static_cast<uint32_t>(maxOutputSize_), static_cast<uint32_t>(k2)};
-    layout::RowMajor layoutD2{static_cast<uint32_t>(m_ * topK_), static_cast<uint32_t>(n2)};
+    layout::RowMajor layoutD2{d2Rows, static_cast<uint32_t>(n2)};
 
     GemmCoord problemShape{static_cast<uint32_t>(m_), static_cast<uint32_t>(n_), static_cast<uint32_t>(k_)};
     return {problemShape, layoutA1, layoutA2, layoutB1, layoutB2, layoutScale1, layoutScale2, layoutD1, layoutD2};
@@ -586,6 +598,12 @@ __aicore__ inline void MegaMoe<MegaMoeFunc>::ConfigureSharedDispatch(Params& par
         params.layoutSharedB1 = LayoutBInitializer<LayoutB, SharedElementB>::create(k_, common_.sharedN);
         params.layoutSharedWeight2 = LayoutBInitializer<LayoutB, SharedElementB>::create(common_.sharedN / 2U, n2);
         params.layoutSharedB2 = LayoutBInitializer<SharedBf16Layout, bfloat16_t>::create(k2, n2);
+    } else if constexpr (!Types::isW4A8) {
+        params.commAlgCode = common_.commAlgCode;
+        params.domainSize = common_.domainSize > 0U ? common_.domainSize : static_cast<uint32_t>(epWorldSize_);
+        params.crossDomainFactor = common_.crossDomainFactor > 0U ? common_.crossDomainFactor : 1U;
+        params.serverRankSize = common_.serverRankSize > 0U ? common_.serverRankSize : SERVER_RANK_SIZE_A2;
+        params.numMaxTokensPerRank = common_.numMaxTokensPerRank;
     }
 }
 
@@ -593,8 +611,9 @@ template <MegaMoeClass>
 __aicore__ inline void MegaMoe<MegaMoeFunc>::ProcessIndependentShared(bool separateShared, GM_ADDR originalX,
                                                                       GM_ADDR originalY)
 {
-    if constexpr (!IS_A2_ && (std::is_same_v<SharedBType_, int8_t> || std::is_same_v<SharedBType_, AscendC::int4b_t> ||
-                              std::is_same_v<SharedBType_, int32_t> || std::is_same_v<SharedBType_, bfloat16_t>)) {
+    if constexpr ((!IS_A2_ && (std::is_same_v<SharedBType_, int8_t> || std::is_same_v<SharedBType_, AscendC::int4b_t> ||
+                               std::is_same_v<SharedBType_, int32_t> || std::is_same_v<SharedBType_, bfloat16_t>)) ||
+                  (IS_A2_ && (std::is_same_v<SharedBType_, int8_t> || std::is_same_v<SharedBType_, bfloat16_t>))) {
         if (separateShared && common_.sharedExpertNum > 0U) {
             // Route-only unpermute must publish its final
             // output before the independent shared stage can reuse hardware flags.
@@ -620,7 +639,8 @@ __aicore__ inline void MegaMoe<MegaMoeFunc>::ProcessDispatch()
     GM_ADDR originalY = yGM_;
     // The W4/W8 combination also overlaps when the two FFNs use different I.
     constexpr bool differentSharedType = !std::is_same_v<SharedBType_, BType_>;
-    const bool separateShared = !IS_A2_ && !Types::overlapW4W8 && (differentSharedType || common_.sharedN != common_.N);
+    const bool separateShared = IS_A2_ ? (common_.sharedExpertNum > 0U)
+                                       : (!Types::overlapW4W8 && (differentSharedType || common_.sharedN != common_.N));
     if (separateShared) {
         sharedExpertNum_ = 0;
     }
