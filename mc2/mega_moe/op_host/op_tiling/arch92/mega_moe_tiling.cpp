@@ -676,6 +676,8 @@ ge::graphStatus MegaMoeTilingFuncImplArch92(gert::TilingContext* context, MegaMo
     if (tilingData->compute.topoType == TOPO_TYPE_MTE) {
         OP_TILING_CHECK(SetMteDedupModeParams(tilingData, nodeName) != ge::GRAPH_SUCCESS,
                         OP_LOGE_WITHOUT_REPORT(nodeName, "dedup mode params are invalid."), return ge::GRAPH_FAILED);
+    } else if (IsLayeredTopology(tilingData->compute.topoType)) {
+        ApplyLayeredServerCombineBenefitGate(tilingData, nodeName);
     }
 
     // 平台与资源规划。

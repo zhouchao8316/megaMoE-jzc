@@ -680,9 +680,33 @@ def mega_moe(
     shared_l2_weights_sf: Optional[List[torch.Tensor]] = None,
     shared_l1_bias: Optional[List[torch.Tensor]] = None,
     shared_l2_bias: Optional[List[torch.Tensor]] = None,
+    num_max_tokens_per_rank: Optional[int] = None,
+    max_recv_token_num: Optional[int] = None,
+    combine_comm_mode: Optional[int] = None,
+    combine_quant_mode: Optional[int] = None,
 ):
     shared_quant_dtype_int = _dtype_to_int(
         shared_expert_quant_out_dtype, "shared_expert_quant_out_dtype"
+    )
+    eff_num_max_tokens = (
+        sym_buffer.num_max_tokens_per_rank
+        if num_max_tokens_per_rank is None
+        else num_max_tokens_per_rank
+    )
+    eff_max_recv = (
+        sym_buffer.max_recv_token_num
+        if max_recv_token_num is None
+        else max_recv_token_num
+    )
+    eff_combine_comm = (
+        sym_buffer.combine_comm_mode
+        if combine_comm_mode is None
+        else combine_comm_mode
+    )
+    eff_combine_quant = (
+        sym_buffer.combine_quant_mode
+        if combine_quant_mode is None
+        else combine_quant_mode
     )
     return torch.ops.cann_ops_transformer.npu_mega_moe(
         sym_buffer.context,
@@ -707,12 +731,12 @@ def mega_moe(
         shared_bias1=shared_l1_bias,
         shared_bias2=shared_l2_bias,
         mask_buffer=sym_buffer.mask_buffer,
-        max_recv_token_num=sym_buffer.max_recv_token_num,
+        max_recv_token_num=eff_max_recv,
         dispatch_quant_mode=sym_buffer.dispatch_quant_mode,
-        combine_quant_mode=sym_buffer.combine_quant_mode,
+        combine_quant_mode=eff_combine_quant,
         comm_alg=sym_buffer.comm_alg,
-        combine_comm_mode=sym_buffer.combine_comm_mode,
-        num_max_tokens_per_rank=sym_buffer.num_max_tokens_per_rank,
+        combine_comm_mode=eff_combine_comm,
+        num_max_tokens_per_rank=eff_num_max_tokens,
         activation=activation,
         activation_clamp=activation_clamp,
         activation_params=activation_params,

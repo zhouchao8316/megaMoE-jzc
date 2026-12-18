@@ -11,6 +11,7 @@
 #ifndef MEGA_MOE_TILING_CHECK_H
 #define MEGA_MOE_TILING_CHECK_H
 
+#include <cstdlib>
 #include "mega_moe_dedup_gate.h"
 #include "mega_moe_tiling_buffer_calc.h"
 namespace optiling {
@@ -2083,6 +2084,55 @@ static ge::graphStatus ApplyDedupCombineCapacityGate(MegaMoeTilingData* tilingDa
                             .c_str()),
                     return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
+}
+
+/*
+ * Layered (URMA/UBX/UBoE) 跨机两跳 Server Combine 收益自适应降级门：
+ * 仅依据全卡严格一致的 numMaxTokensPerRank / epWorldSize / rankNumPerServer 判决（绝不读单卡 bs，避免 DP+EP 跨卡协议错位）：
+ *   1. 单机（serverNum <= 1）无跨机合并流量，或小 Batch Decode（numMaxTokensPerRank <= lowerMaxBs，默认 16，
+ *      可通过环境变量 MEGAMOE_A5_SERVER_DEDUP_LOWER_MAX_BS 调整，设为 0 关闭降级）时，两跳中转同步开销大于跨机聚合节省，
+ *      自动降级为单跳直发 DEDUP_MODE_OFF；
+ *   2. 降级后可选通过 MEGAMOE_A5_LOWER_COMBINE_QUANT_MODE={3,4} 自动切换为单跳 FP8 量化 Combine（默认 0 保持 BF16 无损）。
+ */
+static void ApplyLayeredServerCombineBenefitGate(MegaMoeTilingData* tilingData, const char* nodeName)
+{
+    (void)nodeName;
+    if (!IsLayeredTopology(tilingData->compute.topoType) ||
+        !MegaMoeImpl::IsServerCombineDedupOn(tilingData->compute.dedupMode)) {
+        return;
+    }
+    const int64_t epWorld = tilingData->compute.epWorldSize;
+    const int64_t effRanksPerServer =
+        (tilingData->rankNumPerServer == 0U || static_cast<int64_t>(tilingData->rankNumPerServer) > epWorld)
+            ? epWorld
+            : static_cast<int64_t>(tilingData->rankNumPerServer);
+    const int64_t serverNum = effRanksPerServer > 0 ? ops::CeilDiv(epWorld, effRanksPerServer) : 1;
+
+    int64_t lowerMaxBs = 16;
+    if (const char* envVal = std::getenv("MEGAMOE_A5_SERVER_DEDUP_LOWER_MAX_BS")) {
+        lowerMaxBs = std::atoll(envVal);
+    }
+
+    const bool singleServerNoBenefit = (serverNum <= 1 && lowerMaxBs > 0);
+    const bool smallBatchLatencyBound = (lowerMaxBs > 0 && tilingData->compute.numMaxTokensPerRank <= lowerMaxBs);
+    if (!singleServerNoBenefit && !smallBatchLatencyBound) {
+        return;
+    }
+
+    tilingData->compute.dedupMode = DEDUP_MODE_OFF;
+    if (!IsA16W16GmmMode(tilingData->moeGmmMode)) {
+        if (const char* quantEnv = std::getenv("MEGAMOE_A5_LOWER_COMBINE_QUANT_MODE")) {
+            const int64_t qMode = std::atoll(quantEnv);
+            if (qMode == COMBINE_QUANT_OUT_TYPE_E5M2 || qMode == COMBINE_QUANT_OUT_TYPE_E4M3FN) {
+                tilingData->combineQuantMode = static_cast<uint32_t>(qMode);
+            }
+        }
+    }
+    OP_LOGI(nodeName,
+            "layered server-combine gate: lower DEDUP_MODE_SERVER_COMBINE -> DEDUP_MODE_OFF "
+            "(numMaxTokensPerRank=%ld, lowerMaxBs=%ld, serverNum=%ld, combineQuantMode=%u)",
+            static_cast<long>(tilingData->compute.numMaxTokensPerRank), static_cast<long>(lowerMaxBs),
+            static_cast<long>(serverNum), tilingData->combineQuantMode);
 }
 
 } // namespace

@@ -644,11 +644,13 @@ ge::graphStatus MegaMoeTilingFuncImplArch35(gert::TilingContext* context, MegaMo
                     OP_LOGE_WITHOUT_REPORT(nodeName, "token capacity attributes are invalid."),
                     return ge::GRAPH_FAILED);
 
-    // MTE 去重容量与收益检查依赖 token 数量上限；最终模式用于后续布局和 CCL 容量检查。
+    // MTE 去重容量与收益检查依赖 token 数量上限；Layered 跨机 Server Combine 同样在此按全卡一致上界做小 Batch 降级。
     if (tilingData->compute.topoType == TOPO_TYPE_MTE) {
         OP_TILING_CHECK(CheckMteDedupCapacityAndBenefit(tilingData, nodeName) != ge::GRAPH_SUCCESS,
                         OP_LOGE_WITHOUT_REPORT(nodeName, "MTE dedup capacity or benefit check failed."),
                         return ge::GRAPH_FAILED);
+    } else if (IsLayeredTopology(tilingData->compute.topoType)) {
+        ApplyLayeredServerCombineBenefitGate(tilingData, nodeName);
     }
 
     // 按最终模式规划 Wave 和 buffer。
